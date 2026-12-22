@@ -16,7 +16,7 @@ import { Database } from "bun:sqlite"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { anthropicMessageText, type AnthropicContentBlock, type AnthropicMessage } from "./live/anthropic-mock.ts"
-import { ScenarioEnv } from "./live/harness.ts"
+import { ScenarioEnv, type ScenarioPluginSource } from "./live/harness.ts"
 import { contentText, type CapturedRequest, type MockAction } from "./live/mock-provider.ts"
 import { isBudgetNotice, parseNotice, type ParsedNotice } from "./live/notice.ts"
 
@@ -26,12 +26,21 @@ interface CliArgs {
   readonly bin?: string
   readonly only?: readonly string[]
   readonly keep: boolean
+  readonly pluginSource?: ScenarioPluginSource
+}
+
+function parsePluginSource(raw: string | undefined): ScenarioPluginSource | undefined {
+  if (raw === undefined || raw === "config") return undefined
+  if (raw === "discovered") return "discovered"
+  if (raw.startsWith("install:")) return { install: raw.slice("install:".length) }
+  throw new Error(`--plugin-source must be "config", "discovered" or "install:<spec>" (got ${JSON.stringify(raw)})`)
 }
 
 function parseArgs(argv: readonly string[]): CliArgs {
   let bin: string | undefined
   let only: string[] | undefined
   let keep = false
+  let pluginSource: string | undefined
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!
     if (arg === "--bin") {
@@ -42,14 +51,20 @@ function parseArgs(argv: readonly string[]): CliArgs {
       only = [...(only ?? []), ...(argv[++i] ?? "").split(",")].filter(Boolean)
     } else if (arg.startsWith("--only=")) {
       only = [...(only ?? []), ...arg.slice("--only=".length).split(",")].filter(Boolean)
+    } else if (arg === "--plugin-source") {
+      pluginSource = argv[++i]
+    } else if (arg.startsWith("--plugin-source=")) {
+      pluginSource = arg.slice("--plugin-source=".length)
     } else if (arg === "--keep") {
       keep = true
     } else if (arg === "--help" || arg === "-h") {
-      console.log("Usage: bun run scripts/validate-live.ts [--bin <opencode>] [--only <scenario,...>] [--keep]")
+      console.log(
+        "Usage: bun run scripts/validate-live.ts [--bin <opencode>] [--only <scenario,...>] [--plugin-source config|discovered|install:<spec>] [--keep]",
+      )
       process.exit(0)
     }
   }
-  return { bin, only, keep }
+  return { bin, only, keep, pluginSource: parsePluginSource(pluginSource) }
 }
 
 async function defaultBin(): Promise<string> {
@@ -134,6 +149,7 @@ interface ScenarioContext {
   readonly bin: string
   readonly pluginPath: string
   readonly keep: boolean
+  readonly pluginSource?: ScenarioPluginSource
 }
 
 interface Scenario {
@@ -149,7 +165,7 @@ const scenarioMultiStep: Scenario = {
     try {
       await env.start()
       const sid = await env.createSession("multistep")
-      checkEqual((await env.timebox(sid, "10s")).status, 204, "timebox set")
+      checkEqual((await env.timebox(sid, "12s")).status, 204, "timebox set")
 
       let startedAt = 0
       let calls = 0
@@ -158,12 +174,12 @@ const scenarioMultiStep: Scenario = {
         calls++
         if (calls === 1) {
           startedAt = req.at
-          // A long-running tool (5.4s of a 10s budget) drives the loop past 50%.
-          return tool("shell", { command: sleepCommand(5_400) })
+          // A long-running tool (6s of a 12s budget) drives the loop past 50%.
+          return tool("shell", { command: sleepCommand(6_000) })
         }
         if (calls === 2) {
           // Hold this "model" response until the deadline has passed, then ask for one quick tool.
-          const wait = Math.max(0, startedAt + 10_400 - Date.now())
+          const wait = Math.max(0, startedAt + 12_400 - Date.now())
           return tool("shell", { command: sleepCommand(150) }, wait)
         }
         if (calls === 3) {
@@ -212,7 +228,7 @@ const scenarioMultiStep: Scenario = {
           `remaining must not grow at request ${i + 1}: ${previous.remaining} -> ${current.remaining}`,
         )
       }
-      check(notices[0]!.allocated === "10s", `allocated should be 10s, got ${notices[0]!.allocated}`)
+      check(notices[0]!.allocated === "12s", `allocated should be 12s, got ${notices[0]!.allocated}`)
       check(
         notices[2]!.remaining.startsWith("0s (over budget by "),
         `request 3 should report overtime, got Remaining: ${notices[2]!.remaining}`,
@@ -883,7 +899,7 @@ async function main(): Promise<void> {
     const started = Date.now()
     process.stdout.write(`[ .... ] ${scenario.name} ... `)
     try {
-      const detail = await scenario.run({ bin, pluginPath: REPO, keep: args.keep })
+      const detail = await scenario.run({ bin, pluginPath: REPO, keep: args.keep, pluginSource: args.pluginSource })
       const ms = Date.now() - started
       results.push({ name: scenario.name, ok: true, ms })
       console.log(`\r[ PASS ] ${scenario.name} (${(ms / 1000).toFixed(1)}s)${detail === "" ? "" : `\n         ${detail}`}`)

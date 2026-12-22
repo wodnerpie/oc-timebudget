@@ -12,6 +12,8 @@ import { isBudgetNotice, parseNotice, type ParsedNotice } from "./notice.ts"
 
 export type ScenarioProtocol = "openai-compatible" | "anthropic"
 
+export type ScenarioPluginSource = "config" | "discovered" | { readonly install: string }
+
 export interface ScenarioEnvOptions {
   readonly name: string
   readonly bin: string
@@ -19,6 +21,11 @@ export interface ScenarioEnvOptions {
   readonly pluginOptions?: Record<string, unknown>
   /** Wire protocol of the mock provider. Defaults to OpenAI Chat Completions. */
   readonly protocol?: ScenarioProtocol
+  /**
+   * How the plugin is loaded: configured local directory (default), auto-discovered under
+   * `<config>/plugins/`, or installed globally with `opencode plugin add <spec>`.
+   */
+  readonly pluginSource?: ScenarioPluginSource
   /** Keep the temporary directory (logs, DB) after cleanup for inspection. */
   readonly keep?: boolean
 }
@@ -49,6 +56,7 @@ export class ScenarioEnv {
   readonly pluginPath: string
   readonly pluginOptions: Record<string, unknown> | undefined
   readonly protocol: ScenarioProtocol
+  readonly pluginSource: ScenarioPluginSource
   readonly keep: boolean
   readonly rootDir: string
   readonly homeDir: string
@@ -68,6 +76,7 @@ export class ScenarioEnv {
     this.pluginPath = options.pluginPath
     this.pluginOptions = options.pluginOptions
     this.protocol = options.protocol ?? "openai-compatible"
+    this.pluginSource = options.pluginSource ?? "config"
     this.keep = options.keep === true
     this.rootDir = pickTempDirName(options.name)
     this.homeDir = path.join(this.rootDir, "home")
@@ -87,10 +96,45 @@ export class ScenarioEnv {
       await this.mock.start()
     }
 
+    const configPath = path.join(this.configDir, "opencode.json")
+    let installedPlugins: unknown[] | undefined
+
+    if (this.pluginSource === "discovered") {
+      // Copy the package into the auto-discovered global plugins directory (no config entry).
+      const target = path.join(this.configDir, "plugins", "oc-timebudget")
+      await fs.mkdir(target, { recursive: true })
+      await fs.copyFile(path.join(this.pluginPath, "package.json"), path.join(target, "package.json"))
+      await fs.copyFile(path.join(this.pluginPath, "index.ts"), path.join(target, "index.ts"))
+      await fs.cp(path.join(this.pluginPath, "src"), path.join(target, "src"), { recursive: true })
+    } else if (typeof this.pluginSource === "object") {
+      // Real global install through OpenCode's own plugin manager.
+      const install = Bun.spawn([this.bin, "plugin", "add", this.pluginSource.install], {
+        cwd: this.projectDir,
+        env: this.env(),
+        stdout: "pipe",
+        stderr: "pipe",
+      })
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(install.stdout).text(),
+        new Response(install.stderr).text(),
+        install.exited,
+      ])
+      if (code !== 0) {
+        throw new Error(`opencode plugin add ${this.pluginSource.install} failed (${code})\n${stdout}\n${stderr}`)
+      }
+      try {
+        const existing = JSON.parse(await fs.readFile(configPath, "utf8")) as Record<string, unknown>
+        if (Array.isArray(existing.plugins)) installedPlugins = existing.plugins
+      } catch {
+        // No config written by plugin add; keep going with our generated one.
+      }
+    }
+
     const pluginEntry: Record<string, unknown> = {
       package: this.pluginPath.replaceAll("\\", "/"),
       ...(this.pluginOptions === undefined ? {} : { options: this.pluginOptions }),
     }
+    const plugins = installedPlugins ?? (this.pluginSource === "discovered" ? [] : [pluginEntry])
     const config = {
       $schema: "https://opencode.ai/config.json",
       model: anthropic ? "mock-anthropic/claude-test-1" : "mock/mock-model",
@@ -129,9 +173,9 @@ export class ScenarioEnv {
             },
           },
       permissions: [{ action: "*", resource: "*", effect: "allow" }],
-      plugins: [pluginEntry],
+      plugins,
     }
-    await fs.writeFile(path.join(this.configDir, "opencode.json"), JSON.stringify(config, null, 2), "utf8")
+    await fs.writeFile(configPath, JSON.stringify(config, null, 2), "utf8")
   }
 
   private env(): Record<string, string> {
