@@ -17,7 +17,7 @@ beforeEach(async () => {
 afterEach(async () => {
   if (originalStateEnv === undefined) delete process.env.OPENCODE_TIMEBOX_STATE
   else process.env.OPENCODE_TIMEBOX_STATE = originalStateEnv
-  await fs.rm(dir, { recursive: true, force: true })
+  await fs.rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }).catch(() => {})
 })
 
 function inputWithParents(parents: Record<string, string | undefined> = {}): V1PluginInput {
@@ -213,13 +213,17 @@ describe("V1 adapter — hard stop", () => {
     })
 
     const guideOnly = createV1Server(inputWithParents(), { timezone: "UTC" })
-    expect(guideOnly["tool.execute.before"]).toBeUndefined()
+    expect(typeof guideOnly["tool.execute.before"]).toBe("function")
     const output = chat("ses_a")
     await guideOnly["experimental.chat.messages.transform"]!({}, output)
     const notice = noticeText(output.messages)
     expect(notice).toContain("Phase: budget exhausted")
     expect(notice).toContain("Stop further unnecessary work")
     expect(notice).not.toContain("Hard stop:")
+    // Default mode guides only; the tool hook still exists for timing observation but does not block.
+    await expect(
+      guideOnly["tool.execute.before"]!({ tool: "shell", sessionID: "ses_a", callID: "call_0" }, { args: {} }),
+    ).resolves.toBeUndefined()
 
     const hardStop = createV1Server(inputWithParents(), { timezone: "UTC", hardStop: true })
     const hardNotice = chat("ses_a")
@@ -243,5 +247,80 @@ describe("V1 adapter — hard stop", () => {
     await expect(
       hooks["tool.execute.before"]!({ tool: "shell", sessionID: "ses_other" }, { args: {} }),
     ).resolves.toBeUndefined()
+  })
+})
+
+describe("V1 adapter — predictive reminders and measurements", () => {
+  test("--reminders schedules milestones; the first inference delivers the initial reminder exactly once", async () => {
+    const hooks = createV1Server(inputWithParents(), { timezone: "UTC" })
+    await runTimebox(hooks, "ses_a", "30m --reminders 6")
+    const first = chat("ses_a")
+    await hooks["experimental.chat.messages.transform"]!({}, first)
+    const text = noticeText(first.messages)
+    expect(text).toContain("Reminder: 1 of 6 delivered — ideal remaining 30m; actual remaining ")
+    expect(text).toMatch(
+      /Reminder: 1 of 6 delivered — ideal remaining 30m; actual remaining (30m|29m 59s); (on time|\d+(ms|s) late)/,
+    )
+
+    const state = await readState()
+    expect(state.sessions.ses_a.v).toBe(2)
+    expect(state.sessions.ses_a.reminder.count).toBe(6)
+    expect(state.sessions.ses_a.reminder.next).toBe(1)
+    expect(state.sessions.ses_a.reminder.delivered).toEqual([0])
+    // Countdown lines are model-context only, never state.
+    expect(await fs.readFile(stateFile, "utf8")).not.toContain("[TIME BUDGET]")
+
+    // Immediately calling again must not deliver the next milestone early (or duplicate the first).
+    const second = chat("ses_a")
+    await hooks["experimental.chat.messages.transform"]!({}, second)
+    const text2 = noticeText(second.messages)
+    expect(text2).not.toContain("Reminder:")
+    expect(text2).not.toContain("Reminder: 1 of 6")
+    expect((await readState()).sessions.ses_a.reminder.next).toBe(1)
+  })
+
+  test("tool hooks and message events feed the rolling statistics persisted with the timer", async () => {
+    const hooks = createV1Server(inputWithParents(), { timezone: "UTC" })
+    await runTimebox(hooks, "ses_a", "30m --reminders 6")
+
+    // First inference establishes the reminder and the last-inference timestamp.
+    await hooks["experimental.chat.messages.transform"]!({}, chat("ses_a"))
+    // Simulate a tool call between inferences.
+    await hooks["tool.execute.before"]!({ tool: "bash", sessionID: "ses_a", callID: "call_1" }, { args: {} })
+    await Bun.sleep(30)
+    await hooks["tool.execute.after"]!({ tool: "bash", sessionID: "ses_a", callID: "call_1", args: {} }, {})
+    // V1 message.updated event yields model inference duration.
+    await hooks.event!({
+      event: {
+        type: "message.updated",
+        properties: {
+          sessionID: "ses_a",
+          info: { id: "msg_assistant_1", role: "assistant", time: { created: 1_000, completed: 1_050 } },
+        },
+      },
+    })
+    await hooks["experimental.chat.messages.transform"]!({}, chat("ses_a"))
+    const state = await readState()
+    const stats = state.sessions.ses_a.reminder.stats
+    expect(stats.inference.n).toBe(1)
+    expect(stats.inference.mean).toBe(50)
+    expect(stats.toolCall.n).toBe(1)
+    expect(stats.toolCall.mean).toBeGreaterThanOrEqual(25)
+    expect(stats.toolCalls).toBe(1)
+    expect(stats.phases.total).toBe(1)
+    expect(stats.phases.sequential).toBe(1)
+    expect(stats.toolWall.n).toBe(1)
+    expect(stats.interval.n).toBe(1)
+    expect(stats.interval.mean).toBeGreaterThan(0)
+  })
+
+  test("a new user turn boundary prevents idle time becoming an interval observation", async () => {
+    const hooks = createV1Server(inputWithParents(), { timezone: "UTC" })
+    await runTimebox(hooks, "ses_a", "30m --reminders 6")
+    await hooks["experimental.chat.messages.transform"]!({}, chat("ses_a"))
+    await hooks["chat.message"]!({ sessionID: "ses_a" }, {})
+    await hooks["experimental.chat.messages.transform"]!({}, chat("ses_a"))
+    const state = await readState()
+    expect(state.sessions.ses_a.reminder.stats.interval.n).toBe(0)
   })
 })

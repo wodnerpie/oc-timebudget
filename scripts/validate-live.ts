@@ -129,12 +129,36 @@ function kvKeysMentioning(env: ScenarioEnv, needle: string): string[] {
   }
 }
 
+/** Parsed budget record (timer + reminder schedule + rolling stats) persisted in plugin KV. */
+function kvBudgetRecord(env: ScenarioEnv, sessionID: string): any | undefined {
+  const db = new Database(path.join(env.homeDir, ".local", "share", "opencode", "opencode.db"), { readonly: true })
+  try {
+    const row = db.query("SELECT value FROM kv WHERE key LIKE ?").get(`%budget:v1:${sessionID}`) as
+      | { value: unknown }
+      | null
+    if (row === null) return undefined
+    const raw =
+      typeof row.value === "string"
+        ? row.value
+        : row.value instanceof Uint8Array
+          ? new TextDecoder().decode(row.value)
+          : String(row.value)
+    return JSON.parse(raw)
+  } finally {
+    db.close()
+  }
+}
+
 // ---- Mock actions -------------------------------------------------------------------------------
 
 const text = (value: string, delayMs?: number): MockAction =>
   delayMs === undefined ? { type: "text", text: value } : { type: "text", text: value, delayMs }
 const tool = (name: string, args: Record<string, unknown>, delayMs?: number): MockAction =>
   delayMs === undefined ? { type: "tool", name, args } : { type: "tool", name, args, delayMs }
+const tools = (
+  calls: ReadonlyArray<{ readonly name: string; readonly args: Record<string, unknown> }>,
+  delayMs?: number,
+): MockAction => (delayMs === undefined ? { type: "tools", calls } : { type: "tools", calls, delayMs })
 
 /** Cross-platform sleep executed by the shell tool. */
 const sleepCommand = (ms: number) => `node -e "setTimeout(() => {}, ${ms})"`
@@ -168,7 +192,7 @@ const scenarioMultiStep: Scenario = {
     try {
       await env.start()
       const sid = await env.createSession("multistep")
-      checkEqual((await env.timebox(sid, "12s")).status, 204, "timebox set")
+      checkEqual((await env.timebox(sid, "20s")).status, 204, "timebox set")
 
       let startedAt = 0
       let calls = 0
@@ -177,12 +201,12 @@ const scenarioMultiStep: Scenario = {
         calls++
         if (calls === 1) {
           startedAt = req.at
-          // A long-running tool (6s of a 12s budget) drives the loop past 50%.
-          return tool("shell", { command: sleepCommand(6_000) })
+          // A long-running tool (9s of a 20s budget) drives the loop past 50%.
+          return tool("shell", { command: sleepCommand(9_000) })
         }
         if (calls === 2) {
           // Hold this "model" response until the deadline has passed, then ask for one quick tool.
-          const wait = Math.max(0, startedAt + 12_400 - Date.now())
+          const wait = Math.max(0, startedAt + 20_600 - Date.now())
           return tool("shell", { command: sleepCommand(150) }, wait)
         }
         if (calls === 3) {
@@ -231,7 +255,7 @@ const scenarioMultiStep: Scenario = {
           `remaining must not grow at request ${i + 1}: ${previous.remaining} -> ${current.remaining}`,
         )
       }
-      check(notices[0]!.allocated === "12s", `allocated should be 12s, got ${notices[0]!.allocated}`)
+      check(notices[0]!.allocated === "20s", `allocated should be 20s, got ${notices[0]!.allocated}`)
       check(
         notices[2]!.remaining.startsWith("0s (over budget by "),
         `request 3 should report overtime, got Remaining: ${notices[2]!.remaining}`,
@@ -532,6 +556,7 @@ const scenarioRestart: Scenario = {
         `elapsed should keep counting while the app was closed (gap ${elapsedGap}ms, stopped at ${stoppedAt})`,
       )
       check(after.consumedPercent > before.consumedPercent, "consumed grows across restart")
+      checkEqual(after.reminder, undefined, "restart must not re-deliver an already delivered reminder milestone")
       assertNoPersistedCountdown(await env.context(sid))
 
       return `deadline ${after.deadlineIso} survived restart; elapsed ${before.elapsed} -> ${after.elapsed}`
@@ -871,6 +896,131 @@ function contentBlocks(message: AnthropicMessage | undefined): ReadonlyArray<Ant
   return Array.isArray(message.content) ? message.content : []
 }
 
+const scenarioPredictiveReminders: Scenario = {
+  name: "predictive-reminders",
+  async run(ctx) {
+    const env = new ScenarioEnv({ ...ctx, name: "predictive-reminders", pluginOptions: { timezone: "UTC" } })
+    await env.setup()
+    try {
+      await env.start()
+      const fixture = path.join(env.projectDir, "note.txt")
+      await fs.writeFile(fixture, "fixture for fast reads\n", "utf8")
+      const sid = await env.createSession("predictive reminders")
+      checkEqual((await env.timebox(sid, "30s --reminders 10")).status, 204, "set 30s budget with 10 reminders")
+
+      let calls = 0
+      env.mock.handler = async (req) => {
+        if (req.sessionID !== sid || !isBudgetNotice(req.lastText)) return text("auxiliary response")
+        calls++
+        if (calls === 1) {
+          // Slow model response followed by a fast read: the first interval observation is ~1.9s.
+          return tool("read", { path: fixture }, 1_800)
+        }
+        if (calls === 2) {
+          // Fast read: the next inference comes quickly, so the scheduler should wait for target 6s.
+          return tool("read", { path: fixture })
+        }
+        if (calls === 3) {
+          // Two parallel long shell runs cross the 6s, 9s and 12s milestones before the next inference.
+          return tools([
+            { name: "shell", args: { command: sleepCommand(9_500) } },
+            { name: "shell", args: { command: sleepCommand(9_500) } },
+          ])
+        }
+        return text("predictive run finished")
+      }
+
+      await env.runPrompt(sid, "Run the predictive reminder scenario")
+      const requests = env.budgetRequests(sid)
+      checkEqual(requests.length, 4, "main-loop inference count")
+      const notices = requests.map(noticeOf)
+
+      // Request 1: initial reminder (ideal remaining 30s).
+      const initial = notices[0]!
+      check(initial.reminder !== undefined, "request 1 should deliver the initial reminder")
+      checkEqual(initial.reminder!.ordinal, 1, "initial reminder ordinal")
+      checkEqual(initial.reminder!.count, 10, "reminder count")
+      checkEqual(initial.reminder!.idealRemainingMs, 30_000, "initial ideal remaining")
+      check(
+        initial.reminder!.deltaMs >= 0 && initial.reminder!.deltaMs < 2_000,
+        `initial reminder lateness should be small, got ${initial.reminder!.deltaText}`,
+      )
+      checkEqual(initial.reminder!.skippedOrdinals.length, 0, "initial reminder skipped list")
+      checkEqual(initial.reminder!.actualRemainingText, initial.remaining, "initial reminder reports actual remaining")
+
+      // Request 2: ~1.9s elapsed, still before the 3s milestone; predicted next inference is ~2s away,
+      // so waiting would be much later than sending now → deliver reminder 2 early.
+      const early = notices[1]!
+      const earlyLine = early.raw.split("\n").find((line) => line.startsWith("Reminder:")) ?? "none"
+      check(early.reminder !== undefined, `request 2 should deliver reminder 2 early (line: ${earlyLine})`)
+      checkEqual(early.reminder!.ordinal, 2, "early reminder ordinal")
+      checkEqual(early.reminder!.idealRemainingMs, 27_000, "reminder 2 ideal remaining")
+      check(early.reminder!.deltaMs < 0, `reminder 2 should be early, got ${early.reminder!.deltaText}`)
+      check(
+        early.reminder!.actualRemainingMs >= early.reminder!.idealRemainingMs,
+        `early reminder should report actual remaining >= ideal (${early.reminder!.actualRemainingText})`,
+      )
+      checkEqual(early.reminder!.actualRemainingText, early.remaining, "early reminder reports actual remaining")
+      check(
+        early.raw.includes(`Reminder: 2 of 10 delivered — ideal remaining 27s; actual remaining ${early.remaining}; ${early.reminder!.deltaText}`),
+        "reminder line shows actual remaining (not the ideal target) alongside the timing error",
+      )
+      checkEqual(early.reminder!.skippedOrdinals.length, 0, "early reminder skipped list")
+
+      // Request 3: the last interval was a fast read; prediction says the next inference will land
+      // well before the 6s target, so no reminder is sent early.
+      check(
+        notices[2]!.reminder === undefined,
+        `request 3 should wait (${notices[2]!.raw.split("\n").find((line) => line.startsWith("Reminder:")) ?? "no reminder"})`,
+      )
+
+      // Request 4: the long tool crossed milestones 3, 4 and 5. Only the latest (5) is delivered;
+      // reminders 3 and 4 are skipped instead of arriving as an outdated burst.
+      const afterLong = notices[3]!
+      check(afterLong.reminder !== undefined, "request 4 should deliver one reminder after the long tool")
+      checkEqual(afterLong.reminder!.ordinal, 5, "latest crossed reminder ordinal")
+      checkEqual(afterLong.reminder!.idealRemainingMs, 18_000, "reminder 5 ideal remaining")
+      check(afterLong.reminder!.deltaMs > 0, `reminder 5 should be late, got ${afterLong.reminder!.deltaText}`)
+      checkEqual(JSON.stringify(afterLong.reminder!.skippedOrdinals), "[3,4]", "older crossed reminders skipped")
+      check(
+        afterLong.reminder!.actualRemainingMs <= afterLong.reminder!.idealRemainingMs,
+        `late reminder should report actual remaining <= ideal (${afterLong.reminder!.actualRemainingText})`,
+      )
+      checkEqual(afterLong.reminder!.actualRemainingText, afterLong.remaining, "late reminder reports actual remaining")
+      checkEqual((afterLong.raw.match(/^Reminder: /gm) ?? []).length, 1, "only one reminder line per inference")
+      checkEqual((afterLong.raw.match(/^Skipped reminders: /gm) ?? []).length, 1, "skipped milestones reported once")
+
+      for (let index = 1; index < notices.length; index++) {
+        checkEqual(notices[index]!.deadlineIso, notices[0]!.deadlineIso, `deadline stable at request ${index + 1}`)
+      }
+
+      // Persisted schedule state and measurements (read straight from OpenCode's plugin KV table).
+      const record = kvBudgetRecord(env, sid)
+      check(record !== undefined, "budget record should exist in plugin KV")
+      const reminder = record.reminder
+      checkEqual(reminder.count, 10, "persisted reminder count")
+      checkEqual(reminder.next, 5, "persisted next milestone")
+      checkEqual(JSON.stringify(reminder.delivered), "[0,1,4]", "persisted delivered milestones")
+      checkEqual(JSON.stringify(reminder.skipped), "[2,3]", "persisted skipped milestones")
+      const stats = reminder.stats
+      check(stats.interval.n >= 3, `expected >=3 interval observations, got ${stats.interval.n}`)
+      check(stats.inference.n >= 2, `expected >=2 model duration observations, got ${stats.inference.n}`)
+      check(stats.inference.mean > 150, `model duration observations should include the 1.8s call (mean ${stats.inference.mean})`)
+      check(stats.toolCall.n >= 2, `expected >=2 tool call observations, got ${stats.toolCall.n}`)
+      check(stats.toolWall.n >= 2, `expected >=2 tool wall observations, got ${stats.toolWall.n}`)
+      check(stats.phases.total >= 3, `expected >=3 tool phases, got ${stats.phases.total}`)
+      check(stats.phases.sequential >= 2, `expected sequential phases recorded, got ${stats.phases.sequential}`)
+      check(stats.phases.parallel >= 1, `expected the parallel shell phase recorded, got ${stats.phases.parallel}`)
+      check(stats.phases.maxConcurrency >= 2, `expected max tool concurrency 2, got ${stats.phases.maxConcurrency}`)
+
+      assertNoPersistedCountdown(await env.context(sid))
+      return `delivered 1 (late), 2 (early ${early.reminder!.deltaText}), skipped 3-4, delivered 5 (${afterLong.reminder!.deltaText}); stats: interval n=${stats.interval.n} mean=${Math.round(stats.interval.mean)}ms, inference n=${stats.inference.n}, tools=${stats.toolCalls}, phases=${stats.phases.sequential} seq + ${stats.phases.parallel} parallel (max ${stats.phases.maxConcurrency})`
+    } finally {
+      await env.cleanup()
+    }
+  },
+}
+
 function countCacheControls(value: unknown): number {
   if (Array.isArray(value)) return value.reduce((sum, item) => sum + countCacheControls(item), 0)
   if (value === null || typeof value !== "object") return 0
@@ -892,6 +1042,7 @@ const scenarios: readonly Scenario[] = [
   scenarioHardStop,
   scenarioCustom,
   scenarioAnthropicCache,
+  scenarioPredictiveReminders,
 ]
 
 async function main(): Promise<void> {

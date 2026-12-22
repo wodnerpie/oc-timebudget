@@ -12,7 +12,7 @@ import fs from "node:fs/promises"
 import type { FileHandle } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { isBudgetRecord, type BudgetRecord } from "./budget.ts"
+import { decodeBudgetRecord, type BudgetRecord } from "./budget.ts"
 import type { BudgetStore } from "./store.ts"
 
 const STATE_VERSION = 1
@@ -42,7 +42,8 @@ function decodeState(raw: string): V1State | undefined {
     if (typeof sessionsRaw !== "object" || sessionsRaw === null || Array.isArray(sessionsRaw)) return undefined
     const state = emptyState()
     for (const [sessionID, entry] of Object.entries(sessionsRaw as Record<string, unknown>)) {
-      if (sessionID !== "" && isBudgetRecord(entry)) state.sessions[sessionID] = entry
+      const record = decodeBudgetRecord(entry)
+      if (sessionID !== "" && record !== undefined) state.sessions[sessionID] = record
     }
     return state
   } catch {

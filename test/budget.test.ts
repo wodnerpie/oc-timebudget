@@ -2,8 +2,10 @@ import { describe, expect, test } from "bun:test"
 import {
   EXHAUSTED_GUIDANCE,
   EXHAUSTED_HARD_STOP_GUIDANCE,
+  RECORD_VERSION,
   TIER_GUIDANCE,
   createBudgetRecord,
+  decodeBudgetRecord,
   extendBudgetRecord,
   formatDeadline,
   formatZonedDateTime,
@@ -16,56 +18,105 @@ import {
   type BudgetRecord,
 } from "../src/budget.ts"
 import type { Thresholds } from "../src/options.ts"
+import {
+  applyPendingObservations,
+  createReminderState,
+  emptyPendingObservations,
+  planReminder,
+  type ReminderDelivery,
+} from "../src/scheduler.ts"
 
 const THRESHOLDS: Thresholds = { prioritize: 50, verify: 80, finalize: 95 }
 const T0 = Date.parse("2026-12-22T14:30:00.000Z")
 const HOUR = 3_600_000
+const MINUTE = 60_000
 
-describe("BudgetRecord", () => {
-  test("creates a record whose deadline is start + allocation", () => {
-    const record = createBudgetRecord(T0, 3 * HOUR)
+describe("BudgetRecord v2", () => {
+  test("creates a record whose deadline is start + allocation, with a reminder schedule", () => {
+    const record = createBudgetRecord(T0, 3 * HOUR, 6)
     expect(record).toEqual({
-      v: 1,
+      v: RECORD_VERSION,
       allocatedMs: 3 * HOUR,
       startedAt: T0,
       deadlineAt: T0 + 3 * HOUR,
       updatedAt: T0,
+      reminder: createReminderState(6),
     })
     expect(isBudgetRecord(record)).toBe(true)
   })
 
-  test("extends allocation and deadline while preserving the start time", () => {
-    const record = createBudgetRecord(T0, 3 * HOUR)
-    const later = T0 + 40 * 60_000
-    const extended = extendBudgetRecord(record, 30 * 60_000, later)
+  test("extends allocation and deadline while preserving the start time and reminder state", () => {
+    const record = createBudgetRecord(T0, 3 * HOUR, 6)
+    const withProgress: BudgetRecord = {
+      ...record,
+      reminder: {
+        ...record.reminder,
+        next: 2,
+        delivered: [0, 1],
+        stats: applyPendingObservations(record.reminder, { ...emptyPendingObservations(), intervalMs: 5_000 }).stats,
+      },
+    }
+    const later = T0 + 40 * MINUTE
+    const extended = extendBudgetRecord(withProgress, 30 * MINUTE, later)
     expect(extended.startedAt).toBe(T0)
     expect(extended.allocatedMs).toBe(3.5 * HOUR)
     expect(extended.deadlineAt).toBe(T0 + 3.5 * HOUR)
     expect(extended.updatedAt).toBe(later)
+    expect(extended.reminder.count).toBe(6)
+    expect(extended.reminder.next).toBe(2)
+    expect(extended.reminder.delivered).toEqual([0, 1])
+    expect(extended.reminder.stats).toEqual(withProgress.reminder.stats)
+    // Cloned, not shared.
+    expect(extended.reminder).not.toBe(withProgress.reminder)
+    expect(extended.reminder.delivered).not.toBe(withProgress.reminder.delivered)
+    expect(extended.reminder.stats).not.toBe(withProgress.reminder.stats)
     expect(isBudgetRecord(extended)).toBe(true)
   })
 
   test("rejects malformed records", () => {
-    const good = createBudgetRecord(T0, HOUR)
+    const good = createBudgetRecord(T0, HOUR, 6)
     const bad: unknown[] = [
       null,
       undefined,
       "record",
       [],
-      { ...good, v: 2 },
+      { ...good, v: 1 },
       { ...good, allocatedMs: 0 },
       { ...good, allocatedMs: -1 },
       { ...good, allocatedMs: Number.NaN },
       { ...good, startedAt: "soon" },
       { ...good, deadlineAt: good.deadlineAt + 1 },
       { ...good, updatedAt: -1 },
+      { ...good, reminder: undefined },
+      { ...good, reminder: { ...good.reminder, next: 7 } },
+      { ...good, reminder: { ...good.reminder, count: 101 } },
+      { ...good, reminder: { ...good.reminder, next: 1, delivered: [] } },
+      { ...good, reminder: { ...good.reminder, stats: {} } },
     ]
     for (const value of bad) expect(isBudgetRecord(value)).toBe(false)
+  })
+
+  test("decodes legacy V1 records as V2 with reminders disabled", () => {
+    const legacy = { v: 1, allocatedMs: HOUR, startedAt: T0, deadlineAt: T0 + HOUR, updatedAt: T0 }
+    expect(isBudgetRecord(legacy)).toBe(false)
+    const decoded = decodeBudgetRecord(legacy)
+    expect(decoded).toEqual({
+      v: RECORD_VERSION,
+      allocatedMs: HOUR,
+      startedAt: T0,
+      deadlineAt: T0 + HOUR,
+      updatedAt: T0,
+      reminder: createReminderState(0),
+    })
+    expect(decodeBudgetRecord({ ...legacy, deadlineAt: 0 })).toBeUndefined()
+    expect(decodeBudgetRecord("nope")).toBeUndefined()
+    const modern = createBudgetRecord(T0, HOUR, 3)
+    expect(decodeBudgetRecord(modern)).toBe(modern)
   })
 })
 
 describe("snapshotBudget", () => {
-  const record = createBudgetRecord(T0, 3 * HOUR)
+  const record = createBudgetRecord(T0, 3 * HOUR, 6)
 
   test("at creation", () => {
     const snapshot = snapshotBudget(record, T0)
@@ -95,16 +146,16 @@ describe("snapshotBudget", () => {
   })
 
   test("after the deadline keeps counting elapsed and reports overtime", () => {
-    const now = record.deadlineAt + 4 * 60_000 + 12_000
+    const now = record.deadlineAt + 4 * MINUTE + 12_000
     const snapshot = snapshotBudget(record, now)
-    expect(snapshot.elapsedMs).toBe(3 * HOUR + 4 * 60_000 + 12_000)
+    expect(snapshot.elapsedMs).toBe(3 * HOUR + 4 * MINUTE + 12_000)
     expect(snapshot.remainingMs).toBe(0)
-    expect(snapshot.overMs).toBe(4 * 60_000 + 12_000)
+    expect(snapshot.overMs).toBe(4 * MINUTE + 12_000)
     expect(snapshot.consumedPercent).toBeCloseTo(102.3333, 3)
   })
 
   test("a system clock earlier than the start never yields negative elapsed or excess remaining", () => {
-    const snapshot = snapshotBudget(record, T0 - 60_000)
+    const snapshot = snapshotBudget(record, T0 - MINUTE)
     expect(snapshot.elapsedMs).toBe(0)
     expect(snapshot.remainingMs).toBe(3 * HOUR)
     expect(snapshot.overMs).toBe(0)
@@ -113,7 +164,7 @@ describe("snapshotBudget", () => {
 })
 
 describe("tierFor", () => {
-  const record = createBudgetRecord(T0, 100_000)
+  const record = createBudgetRecord(T0, 100_000, 0)
   const tierAt = (percent: number, thresholds: Thresholds = THRESHOLDS) =>
     tierFor(snapshotBudget(record, T0 + percent * 1000), thresholds)
 
@@ -173,7 +224,7 @@ describe("deadline formatting", () => {
 })
 
 describe("renderBudgetNotice", () => {
-  const record = createBudgetRecord(T0, 3 * HOUR)
+  const record = createBudgetRecord(T0, 3 * HOUR, 6)
   const at = (elapsedMs: number) => snapshotBudget(record, T0 + elapsedMs)
   const render = (elapsedMs: number, extra?: Partial<Parameters<typeof renderBudgetNotice>[0]>) =>
     renderBudgetNotice({
@@ -195,10 +246,11 @@ describe("renderBudgetNotice", () => {
     expect(text).toContain("Phase: prioritize implementation and completion\n")
     expect(text).toContain(TIER_GUIDANCE.prioritize)
     expect(text).toContain("This is not a user message.")
+    expect(text).not.toContain("Reminder:")
   })
 
   test("evolves guidance and phase at each threshold", () => {
-    const normal = render(10 * 60_000)
+    const normal = render(10 * MINUTE)
     expect(normal).toContain("Phase: normal pace")
     expect(normal).toContain(TIER_GUIDANCE.normal)
 
@@ -222,7 +274,7 @@ describe("renderBudgetNotice", () => {
   })
 
   test("exhausted budget reports overtime and the stop guidance", () => {
-    const text = render(3 * HOUR + (4 * 60_000 + 12_000))
+    const text = render(3 * HOUR + (4 * MINUTE + 12_000))
     expect(text).toContain("Allocated: 3h\n")
     expect(text).toContain("Elapsed: 3h 04m 12s\n")
     expect(text).toContain("Remaining: 0s (over budget by 4m 12s)\n")
@@ -239,13 +291,13 @@ describe("renderBudgetNotice", () => {
     expect(active).toContain(EXHAUSTED_HARD_STOP_GUIDANCE)
     expect(active).not.toContain(EXHAUSTED_GUIDANCE)
 
-    const beforeDeadline = render(60_000, { hardStop: true })
+    const beforeDeadline = render(MINUTE, { hardStop: true })
     expect(beforeDeadline).not.toContain("Hard stop:")
     expect(beforeDeadline).toContain(TIER_GUIDANCE.normal)
   })
 
   test("inherited budgets name the parent session", () => {
-    const text = render(60_000, { inheritedFrom: "ses_parent" })
+    const text = render(MINUTE, { inheritedFrom: "ses_parent" })
     expect(text).toContain("Timer: inherited from parent session ses_parent (shared start time and deadline)")
   })
 
@@ -256,11 +308,82 @@ describe("renderBudgetNotice", () => {
     expect(text).toContain("Budget consumed: 100.0%")
     expect(text).toContain("Phase: budget exhausted")
   })
+
+  test("a delivered reminder reports ideal and actual remaining time, plus lateness/earliness", () => {
+    // 30m budget with 6 reminders: reminder 2 is ideal at 25m remaining (elapsed 5m).
+    const small = createBudgetRecord(T0, 30 * MINUTE, 6)
+    const lateSnapshot = snapshotBudget(small, T0 + 5 * MINUTE + 2_000) // actual remaining 24m 58s, 2s late
+    const latePlan = planReminder({
+      reminder: { ...small.reminder, next: 1 },
+      startedAt: T0,
+      allocatedMs: small.allocatedMs,
+      now: T0 + 5 * MINUTE + 2_000,
+    })
+    const late = renderBudgetNotice({
+      snapshot: lateSnapshot,
+      thresholds: THRESHOLDS,
+      hardStop: false,
+      timezone: "UTC",
+      reminder: latePlan.delivery!,
+    })
+    expect(late).toContain(
+      "Reminder: 2 of 6 delivered — ideal remaining 25m; actual remaining 24m 58s; 2s late\n",
+    )
+    expect(late).toContain("Remaining: 24m 58s\n")
+
+    const earlySnapshot = snapshotBudget(small, T0 + 5 * MINUTE - 20_000) // actual remaining 25m 20s, 20s early
+    const earlyDelivery: ReminderDelivery = {
+      index: 1,
+      ordinal: 2,
+      count: 6,
+      idealAt: T0 + 5 * MINUTE,
+      idealRemainingMs: 25 * MINUTE,
+      deltaMs: -20_000,
+      actualRemainingMs: 25 * MINUTE + 20_000,
+      actualOverMs: 0,
+      skippedIndices: [],
+      prediction: { intervalMs: 1_000, uncertaintyMs: 0, effectiveMs: 1_000, source: "components", samples: 0 },
+    }
+    const early = renderBudgetNotice({
+      snapshot: earlySnapshot,
+      thresholds: THRESHOLDS,
+      hardStop: false,
+      timezone: "UTC",
+      reminder: earlyDelivery,
+    })
+    expect(early).toContain(
+      "Reminder: 2 of 6 delivered — ideal remaining 25m; actual remaining 25m 20s; 20s early\n",
+    )
+  })
+
+  test("overtaken reminders are listed as skipped, not delivered as a burst", () => {
+    const small = createBudgetRecord(T0, 30 * MINUTE, 6)
+    // 12m elapsed: milestones at 5m and 10m are overdue; latest (10m) is delivered, the 5m one skipped.
+    const now = T0 + 12 * MINUTE
+    const plan = planReminder({
+      reminder: { ...small.reminder, next: 1 },
+      startedAt: T0,
+      allocatedMs: small.allocatedMs,
+      now,
+    })
+    expect(plan.delivery?.index).toBe(2)
+    expect(plan.delivery?.skippedIndices).toEqual([1])
+    const text = renderBudgetNotice({
+      snapshot: snapshotBudget(small, now),
+      thresholds: THRESHOLDS,
+      hardStop: false,
+      timezone: "UTC",
+      reminder: plan.delivery!,
+    })
+    expect(text).toContain("Reminder: 3 of 6 delivered — ideal remaining 20m; actual remaining 18m; 2m late")
+    expect(text).toContain("Skipped reminders: 2 (overtaken during a long step; not sent)")
+    expect(text).not.toContain("Reminder: 2 of 6")
+  })
 })
 
 describe("hardStopMessage", () => {
   test("names the blocked tool and the overtime", () => {
-    const record: BudgetRecord = createBudgetRecord(T0, 100_000)
+    const record: BudgetRecord = createBudgetRecord(T0, 100_000, 0)
     const snapshot = snapshotBudget(record, T0 + 120_000 + 5_000)
     const message = hardStopMessage("shell", snapshot)
     expect(message).toContain("Time budget exhausted")

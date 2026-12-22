@@ -123,7 +123,10 @@ async function main(): Promise<void> {
     const deadline = Date.now() + 30_000
     while (Date.now() < deadline) {
       try {
-        const response = await fetch(`${baseUrl}/session`, { headers: { "x-opencode-directory": project } })
+        const response = await fetch(`${baseUrl}/session`, {
+          headers: { "x-opencode-directory": project },
+          signal: AbortSignal.timeout(5_000),
+        })
         if (response.status === 200) return
       } catch {}
       if (child.exitCode !== null) throw new Error(`V1 server exited early (${child.exitCode})\n${logs.slice(-3000)}`)
@@ -139,6 +142,7 @@ async function main(): Promise<void> {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(90_000),
     })
     const raw = await response.text()
     let json: any
@@ -223,6 +227,11 @@ async function main(): Promise<void> {
     checkEqual(notice10.phase, "normal pace", "V1 phase")
     check(setRequest.allText.includes("[TIMEBOX COMMAND RESULT]"), "V1: command result reaches the command turn")
     check(setRequest.allText.includes("Timebox set: 10m"), "V1: command result includes the set confirmation")
+    const initialReminder = parseNotice(setRequest.lastText).reminder
+    check(initialReminder !== undefined, "V1: the command turn delivers the initial scheduled reminder")
+    checkEqual(initialReminder!.ordinal, 1, "V1 initial reminder ordinal")
+    checkEqual(initialReminder!.count, 6, "V1 default reminder count")
+    checkEqual(initialReminder!.idealRemainingMs, 600_000, "V1 initial ideal remaining")
     const stateAfterSet = JSON.parse(await fs.readFile(stateFile, "utf8"))
     checkEqual(stateAfterSet.sessions[sid].allocatedMs, 600_000, "V1 state file allocation")
 
@@ -273,6 +282,10 @@ async function main(): Promise<void> {
     check(
       noticeRestart.elapsedMs > noticeStatus.elapsedMs,
       `V1 elapsed keeps counting across restart (${noticeStatus.elapsed} -> ${noticeRestart.elapsed})`,
+    )
+    check(
+      parseNotice(restartRequest.lastText).reminder === undefined,
+      "V1: restart must not re-deliver the already delivered initial reminder",
     )
 
     // 6. Hard stop: a 1s budget expires, then the shell tool call is blocked; extending lifts it.

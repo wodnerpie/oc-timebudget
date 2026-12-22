@@ -9,6 +9,7 @@ function collector(): { warn: Warner; messages: string[] } {
 describe("normalizeOptions", () => {
   test("returns safe defaults for missing input", () => {
     expect(normalizeOptions(undefined)).toEqual({
+      reminders: 6,
       thresholds: { prioritize: 50, verify: 80, finalize: 95 },
       hardStop: false,
       timezone: "local",
@@ -21,6 +22,7 @@ describe("normalizeOptions", () => {
     const { warn, messages } = collector()
     const options = normalizeOptions(
       {
+        reminders: 9,
         thresholds: { prioritize: 40, verify: 70, finalize: 90 },
         hardStop: true,
         timezone: "Europe/Paris",
@@ -29,12 +31,28 @@ describe("normalizeOptions", () => {
       warn,
     )
     expect(options).toEqual({
+      reminders: 9,
       thresholds: { prioritize: 40, verify: 70, finalize: 90 },
       hardStop: true,
       timezone: "Europe/Paris",
       inheritToSubagents: false,
     })
     expect(messages).toEqual([])
+  })
+
+  test("accepts 0 reminders (off) and the maximum", () => {
+    const { warn, messages } = collector()
+    expect(normalizeOptions({ reminders: 0 }, warn).reminders).toBe(0)
+    expect(normalizeOptions({ reminders: 100 }, warn).reminders).toBe(100)
+    expect(messages).toEqual([])
+  })
+
+  test("falls back to the default reminder count for invalid values", () => {
+    for (const invalid of [-1, 101, 2.5, "6", Number.NaN, true]) {
+      const { warn, messages } = collector()
+      expect(normalizeOptions({ reminders: invalid }, warn).reminders).toBe(6)
+      expect(messages.length).toBe(1)
+    }
   })
 
   test("accepts thresholds as a tuple and merges partial objects with defaults", () => {

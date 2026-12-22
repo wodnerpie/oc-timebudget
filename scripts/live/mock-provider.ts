@@ -46,6 +46,11 @@ export type MockAction =
       readonly args: Record<string, unknown>
       readonly delayMs?: number
     }
+  | {
+      readonly type: "tools"
+      readonly calls: ReadonlyArray<{ readonly name: string; readonly args: Record<string, unknown> }>
+      readonly delayMs?: number
+    }
 
 export type MockHandler = (request: CapturedRequest) => MockAction | undefined | Promise<MockAction | undefined>
 
@@ -161,19 +166,25 @@ export class MockProvider {
     const model = body.model ?? "mock-model"
     const created = Math.floor(Date.now() / 1000)
 
+    const toolCallsOf = (selected: MockAction): Array<{ name: string; args: Record<string, unknown> }> =>
+      selected.type === "tool"
+        ? [{ name: selected.name, args: selected.args }]
+        : selected.type === "tools"
+          ? selected.calls.map((call) => ({ name: call.name, args: call.args }))
+          : []
+
     if (body.stream === false) {
+      const calls = toolCallsOf(action)
       const message =
-        action.type === "tool"
+        action.type === "tool" || action.type === "tools"
           ? {
               role: "assistant",
               content: null,
-              tool_calls: [
-                {
-                  id: this.nextCallID(),
-                  type: "function",
-                  function: { name: action.name, arguments: JSON.stringify(action.args) },
-                },
-              ],
+              tool_calls: calls.map((call) => ({
+                id: this.nextCallID(),
+                type: "function",
+                function: { name: call.name, arguments: JSON.stringify(call.args) },
+              })),
             }
           : { role: "assistant", content: action.text }
       return Response.json({
@@ -181,7 +192,9 @@ export class MockProvider {
         object: "chat.completion",
         created,
         model,
-        choices: [{ index: 0, message, finish_reason: action.type === "tool" ? "tool_calls" : "stop" }],
+        choices: [
+          { index: 0, message, finish_reason: action.type === "text" ? "stop" : "tool_calls" },
+        ],
         usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
       })
     }
@@ -201,18 +214,17 @@ export class MockProvider {
       start: (controller) => {
         try {
           send(controller, chunk({ role: "assistant", content: "" }))
-          if (action.type === "tool") {
+          if (action.type === "tool" || action.type === "tools") {
+            const calls = toolCallsOf(action)
             send(
               controller,
               chunk({
-                tool_calls: [
-                  {
-                    index: 0,
-                    id: this.nextCallID(),
-                    type: "function",
-                    function: { name: action.name, arguments: JSON.stringify(action.args) },
-                  },
-                ],
+                tool_calls: calls.map((call, index) => ({
+                  index,
+                  id: this.nextCallID(),
+                  type: "function",
+                  function: { name: call.name, arguments: JSON.stringify(call.args) },
+                })),
               }),
             )
             send(controller, chunk({}, "tool_calls"))

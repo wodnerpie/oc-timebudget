@@ -4,11 +4,15 @@
  * V1 has no executable command registry and no plugin KV storage, so this adapter maps the
  * same core behavior onto V1's native hooks:
  *  - `experimental.chat.messages.transform` appends the ephemeral [TIME BUDGET] notice to the
- *    outgoing model messages before every agent-loop request (and compaction); nothing is saved.
+ *    outgoing model messages before every request (and compaction), and runs the same
+ *    predictive reminder planner as V2. Nothing is saved.
  *  - `command.execute.before` intercepts the configured `/timebox` command, applies it
  *    deterministically to the file store, and replaces the outgoing parts with the result for
  *    the model to relay (V1 commands always take one model turn; V2 does not).
- *  - `tool.execute.before` enforces the optional hard stop once the budget is exhausted.
+ *  - `tool.execute.before` / `tool.execute.after` measure tool durations and parallel vs
+ *    sequential tool phases; `execute.before` also enforces the optional hard stop.
+ *  - `event` (`message.updated`) records model inference durations.
+ *  - `chat.message` marks a new user turn so idle gaps are not mistaken for inference intervals.
  *  - `config` registers the `/timebox` prompt-template command.
  *  - Subagents inherit their parent's deadline by walking `parentID` through the V1 client.
  */
@@ -20,8 +24,10 @@ import {
   type BudgetRecord,
 } from "./budget.ts"
 import { executeTimeboxCommand } from "./commands.ts"
+import { SessionObserver } from "./observe.ts"
 import { normalizeOptions } from "./options.ts"
-import { resolveBudget } from "./store.ts"
+import { applyPendingObservations, planReminder, type ReminderDelivery } from "./scheduler.ts"
+import { createKeyedQueue, resolveBudget } from "./store.ts"
 import { createV1FileStore } from "./v1-store.ts"
 
 interface V1SessionInfo {
@@ -57,6 +63,8 @@ interface V1Message {
 
 export interface V1Hooks {
   config?: (config: V1Config) => Promise<void>
+  event?: (input: { event?: { type?: string; properties?: unknown } }) => Promise<void>
+  "chat.message"?: (input: { sessionID: string; agent?: string; [key: string]: unknown }, output: unknown) => Promise<void>
   "command.execute.before"?: (
     input: { command: string; sessionID: string; arguments: string },
     output: { parts: unknown[] },
@@ -66,6 +74,15 @@ export interface V1Hooks {
     input: { tool: string; sessionID: string; callID?: string },
     output: { args: unknown },
   ) => Promise<void>
+  "tool.execute.after"?: (
+    input: { tool: string; sessionID: string; callID?: string; args?: unknown },
+    output: unknown,
+  ) => Promise<void>
+}
+
+interface SessionRuntime {
+  readonly observer: SessionObserver
+  ownerSessionID?: string
 }
 
 function errorText(error: unknown): string {
@@ -107,7 +124,26 @@ export function createV1Server(input: V1PluginInput, rawOptions?: unknown): V1Ho
 
   const options = normalizeOptions(rawOptions, (message) => warn(`options: ${message}`))
   const store = createV1FileStore({ warn })
+  const enqueue = createKeyedQueue()
   const parentCache = new Map<string, { value: string | undefined; at: number }>()
+  const runtimes = new Map<string, SessionRuntime>()
+
+  const runtimeFor = (sessionID: string, owner: string): SessionRuntime => {
+    let runtime = runtimes.get(sessionID)
+    if (runtime === undefined) {
+      runtime = { observer: new SessionObserver(), ownerSessionID: owner }
+      runtimes.set(sessionID, runtime)
+    } else {
+      runtime.ownerSessionID = owner
+    }
+    return runtime
+  }
+
+  const resetRuntimesOwnedBy = (owner: string, resetOwnerSession = true): void => {
+    for (const [sessionID, runtime] of [...runtimes]) {
+      if (runtime.ownerSessionID === owner || (resetOwnerSession && sessionID === owner)) runtimes.delete(sessionID)
+    }
+  }
 
   const getParent = async (sessionID: string): Promise<string | undefined> => {
     const now = Date.now()
@@ -151,18 +187,39 @@ export function createV1Server(input: V1PluginInput, rawOptions?: unknown): V1Ho
       }
     },
 
+    // A new user message starts a new turn: do not count the idle gap as an inference interval.
+    "chat.message": async (msg) => {
+      try {
+        const runtime = runtimes.get(String(msg?.sessionID ?? ""))
+        if (runtime !== undefined) runtime.observer.onExecutionEnd()
+      } catch (error) {
+        warn("failed to mark the V1 turn boundary", error)
+      }
+    },
+
     // V1 commands are prompt templates, so `/timebox ...` always reaches one model turn.
     // The timer change itself is deterministic and happens here before that call.
     "command.execute.before": async (cmd, output) => {
       if (cmd?.command !== "timebox") return
       const args = String(cmd.arguments ?? "")
-      const outcome = await executeTimeboxCommand(args, {
-        sessionID: String(cmd.sessionID),
-        now: Date.now(),
-        store,
-        options,
-        getParent,
-      })
+      const sessionID = String(cmd.sessionID)
+      const outcome = await enqueue(sessionID, () =>
+        executeTimeboxCommand(args, {
+          sessionID,
+          now: Date.now(),
+          store,
+          options,
+          getParent,
+        }),
+      )
+      if (outcome.action === "set") {
+        resetRuntimesOwnedBy(sessionID)
+        runtimeFor(sessionID, sessionID)
+      } else if (outcome.action === "extend") {
+        runtimeFor(sessionID, sessionID)
+      } else if (outcome.action === "cancel") {
+        resetRuntimesOwnedBy(sessionID)
+      }
       const commandLine = args.trim() === "" ? "/timebox" : `/timebox ${args.trim()}`
       const text = [
         "[TIMEBOX COMMAND RESULT]",
@@ -181,15 +238,44 @@ export function createV1Server(input: V1PluginInput, rawOptions?: unknown): V1Ho
         if (output === null || typeof output !== "object" || !Array.isArray(output.messages)) return
         const sessionID = sessionIdOf(output.messages)
         if (sessionID === undefined) return
+        const now = Date.now()
         const resolution = await resolveFor(sessionID)
         if (resolution === undefined) return
-        const snapshot = snapshotBudget(resolution.record, Date.now())
+        const owner = resolution.sourceSessionID
+        const runtime = runtimeFor(sessionID, owner)
+        runtime.observer.onInference(now)
+        const pending = runtime.observer.drain()
+
+        let record: BudgetRecord = resolution.record
+        let delivery: ReminderDelivery | undefined
+        if (record.reminder.count > 0) {
+          const planned = await enqueue(owner, async () => {
+            const fresh = await store.get(owner)
+            if (fresh === undefined || fresh.reminder.count <= 0) return undefined
+            const observed = applyPendingObservations(fresh.reminder, pending)
+            const plan = planReminder({
+              reminder: observed,
+              startedAt: fresh.startedAt,
+              allocatedMs: fresh.allocatedMs,
+              now,
+            })
+            const nextRecord: BudgetRecord = { ...fresh, reminder: plan.reminder }
+            await store.set(owner, nextRecord)
+            return { record: nextRecord, delivery: plan.delivery }
+          })
+          if (planned === undefined) return
+          record = planned.record
+          delivery = planned.delivery
+        }
+
+        const snapshot = snapshotBudget(record, now)
         const text = renderBudgetNotice({
           snapshot,
           thresholds: options.thresholds,
           hardStop: options.hardStop,
           timezone: options.timezone,
-          inheritedFrom: resolution.inherited ? resolution.sourceSessionID : undefined,
+          inheritedFrom: resolution.inherited ? owner : undefined,
+          reminder: delivery,
         })
         messageCounter = (messageCounter + 1) % 1_000_000
         output.messages.push({
@@ -205,22 +291,57 @@ export function createV1Server(input: V1PluginInput, rawOptions?: unknown): V1Ho
         warn("failed to inject the V1 time budget notice", error)
       }
     },
-  }
 
-  if (options.hardStop) {
-    hooks["tool.execute.before"] = async (tool) => {
-      let resolution: { record: BudgetRecord; sourceSessionID: string; inherited: boolean } | undefined
-      try {
-        resolution = await resolveFor(String(tool.sessionID))
-      } catch (error) {
-        warn("failed to read V1 time budget state for hard stop", error)
-        return
+    // Tool timing (and the optional hard stop, before the tool is recorded as running).
+    "tool.execute.before": async (tool) => {
+      const sessionID = String(tool.sessionID)
+      const now = Date.now()
+      if (options.hardStop) {
+        let resolution: Awaited<ReturnType<typeof resolveFor>>
+        try {
+          resolution = await resolveFor(sessionID)
+        } catch (error) {
+          warn("failed to read V1 time budget state for hard stop", error)
+          resolution = undefined
+        }
+        if (resolution !== undefined) {
+          const snapshot = snapshotBudget(resolution.record, now)
+          if (tierFor(snapshot, options.thresholds) === "exhausted") {
+            throw new Error(hardStopMessage(String(tool.tool), snapshot))
+          }
+        }
       }
-      if (resolution === undefined) return
-      const snapshot = snapshotBudget(resolution.record, Date.now())
-      if (tierFor(snapshot, options.thresholds) !== "exhausted") return
-      throw new Error(hardStopMessage(String(tool.tool), snapshot))
-    }
+      const runtime = runtimes.get(sessionID)
+      if (runtime !== undefined) runtime.observer.onToolStart(String(tool.callID ?? tool.tool), now)
+    },
+
+    "tool.execute.after": async (tool) => {
+      const runtime = runtimes.get(String(tool.sessionID))
+      if (runtime !== undefined) runtime.observer.onToolEnd(String(tool.callID ?? tool.tool), Date.now())
+    },
+
+    // V1 publishes completed assistant messages with created/completed timestamps.
+    event: async ({ event }) => {
+      try {
+        if (event?.type !== "message.updated" || typeof event.properties !== "object" || event.properties === null) {
+          return
+        }
+        const props = event.properties as {
+          sessionID?: unknown
+          info?: { id?: unknown; role?: unknown; time?: { created?: unknown; completed?: unknown } }
+        }
+        const info = props.info
+        if (info?.role !== "assistant") return
+        const created = info.time?.created
+        const completed = info.time?.completed
+        if (typeof created !== "number" || typeof completed !== "number") return
+        const runtime = runtimes.get(String(props.sessionID ?? ""))
+        if (runtime === undefined) return
+        runtime.observer.recordModelDuration(String(info.id ?? `${props.sessionID}:${completed}`), Math.max(0, completed - created))
+      } catch (error) {
+        warn("failed to record the V1 model duration", error)
+      }
+    },
   }
 
   return hooks

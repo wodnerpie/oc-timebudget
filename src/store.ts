@@ -6,7 +6,7 @@
  * inference time, so children always see the parent's current deadline (extensions
  * included) without resetting the clock.
  */
-import { isBudgetRecord, type BudgetRecord } from "./budget.ts"
+import { decodeBudgetRecord, type BudgetRecord } from "./budget.ts"
 
 export const BUDGET_KEY_PREFIX = "budget:v1:"
 
@@ -31,7 +31,7 @@ export function createStorageStore(storage: StorageLike): BudgetStore {
   return {
     async get(sessionID) {
       const value = await storage.get(budgetKey(sessionID))
-      return isBudgetRecord(value) ? value : undefined
+      return decodeBudgetRecord(value)
     },
     async set(sessionID, record) {
       await storage.set(budgetKey(sessionID), record as unknown)

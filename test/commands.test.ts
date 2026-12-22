@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { createBudgetRecord, type BudgetRecord } from "../src/budget.ts"
+import { createBudgetRecord, extendBudgetRecord, type BudgetRecord } from "../src/budget.ts"
 import {
   TIMEBOX_USAGE,
   TimeboxCommandError,
@@ -55,16 +55,13 @@ describe("executeTimeboxCommand — set", () => {
     const { run, store } = harness()
     const outcome = await run("3h")
     expect(outcome.action).toBe("set")
-    expect(outcome.description).toBe("Timebox set: 3h (ends 2026-12-22 17:30:00 UTC+00:00)")
+    expect(outcome.description).toBe(
+      "Timebox set: 3h · 6 reminders every 30m (ends 2026-12-22 17:30:00 UTC+00:00)",
+    )
     expect(outcome.modelText).toContain("allocated 3h")
     expect(outcome.modelText).toContain("2026-12-22T17:30:00.000Z")
-    expect(store.records.get("ses_root")).toEqual({
-      v: 1,
-      allocatedMs: 3 * HOUR,
-      startedAt: T0,
-      deadlineAt: T0 + 3 * HOUR,
-      updatedAt: T0,
-    })
+    expect(outcome.modelText).toContain("6 reminders every 30m")
+    expect(store.records.get("ses_root")).toEqual(createBudgetRecord(T0, 3 * HOUR, 6))
     expect(outcome.record).toEqual(store.records.get("ses_root")!)
   })
 
@@ -95,7 +92,7 @@ describe("executeTimeboxCommand — set", () => {
     await run("3h", T0)
     const later = T0 + 40 * MINUTE
     const outcome = await run("1h", later)
-    expect(outcome.record).toEqual(createBudgetRecord(later, HOUR))
+    expect(outcome.record).toEqual(createBudgetRecord(later, HOUR, 6))
     expect(store.records.get("ses_root")?.startedAt).toBe(later)
   })
 
@@ -118,11 +115,11 @@ describe("executeTimeboxCommand — status and help", () => {
   })
 
   test("status reports remaining, allocation, percentage and deadline", async () => {
-    const { run } = harness({ records: { ses_root: createBudgetRecord(T0, 3 * HOUR) } })
+    const { run } = harness({ records: { ses_root: createBudgetRecord(T0, 3 * HOUR, 6) } })
     const outcome = await run("status", T0 + 40 * MINUTE)
     expect(outcome.action).toBe("status")
     expect(outcome.description).toBe(
-      "Timebox: 2h 20m left of 3h (22.2% used) · deadline 2026-12-22 17:30:00 UTC+00:00",
+      "Timebox: 2h 20m left of 3h (22.2% used) · deadline 2026-12-22 17:30:00 UTC+00:00 · reminders 0/6 delivered, next ideal remaining 3h",
     )
     expect(outcome.modelText).toContain("allocated 3h")
     expect(outcome.modelText).toContain("elapsed 40m")
@@ -132,10 +129,10 @@ describe("executeTimeboxCommand — status and help", () => {
   })
 
   test("status reports exhaustion and overtime after the deadline", async () => {
-    const { run } = harness({ records: { ses_root: createBudgetRecord(T0, HOUR) } })
+    const { run } = harness({ records: { ses_root: createBudgetRecord(T0, HOUR, 6) } })
     const outcome = await run("status", T0 + HOUR + 4 * MINUTE + 12_000)
     expect(outcome.description).toBe(
-      "Timebox: EXHAUSTED — over budget by 4m 12s (107.0% used) · deadline 2026-12-22 15:30:00 UTC+00:00",
+      "Timebox: EXHAUSTED — over budget by 4m 12s (107.0% used) · deadline 2026-12-22 15:30:00 UTC+00:00 · reminders 0/6 delivered, next ideal remaining 1h",
     )
     expect(outcome.modelText).toContain("0s (over budget by 4m 12s)")
     expect(outcome.modelText).toContain("phase budget exhausted")
@@ -162,20 +159,14 @@ describe("executeTimeboxCommand — status and help", () => {
 
 describe("executeTimeboxCommand — extend", () => {
   test("extends the allocation and deadline while keeping the start time", async () => {
-    const { run, store } = harness({ records: { ses_root: createBudgetRecord(T0, 3 * HOUR) } })
+    const { run, store } = harness({ records: { ses_root: createBudgetRecord(T0, 3 * HOUR, 6) } })
     const now = T0 + 40 * MINUTE
     const outcome = await run("extend 30m", now)
     expect(outcome.action).toBe("extend")
     expect(outcome.description).toBe(
-      "Timebox extended by 30m: 2h 50m left of 3h 30m (19.0% used) · deadline 2026-12-22 18:00:00 UTC+00:00",
+      "Timebox extended by 30m: 2h 50m left of 3h 30m (19.0% used) · deadline 2026-12-22 18:00:00 UTC+00:00 · reminders 0/6 delivered, next ideal remaining 3h 30m",
     )
-    expect(store.records.get("ses_root")).toEqual({
-      v: 1,
-      allocatedMs: 3.5 * HOUR,
-      startedAt: T0,
-      deadlineAt: T0 + 3.5 * HOUR,
-      updatedAt: now,
-    })
+    expect(store.records.get("ses_root")).toEqual(extendBudgetRecord(createBudgetRecord(T0, 3 * HOUR, 6), 30 * MINUTE, now))
   })
 
   test("supports add/+ aliases and uppercase units", async () => {
@@ -247,14 +238,14 @@ describe("executeTimeboxCommand — cancel", () => {
 })
 
 describe("subagent inheritance and commands", () => {
-  const parentRecord = createBudgetRecord(T0, 5 * 60_000)
+  const parentRecord = createBudgetRecord(T0, 5 * 60_000, 6)
   const parents = { ses_child: "ses_root", ses_grandchild: "ses_child" }
 
   test("status resolves the inherited budget through the parent chain", async () => {
     const { run, runtime } = harness({ sessionID: "ses_grandchild", parents, records: { ses_root: parentRecord } })
     const outcome = await run("status", T0 + 60_000)
     expect(outcome.description).toBe(
-      "Timebox: 4m left of 5m (20.0% used) · deadline 2026-12-22 14:35:00 UTC+00:00 · inherited from parent",
+      "Timebox: 4m left of 5m (20.0% used) · deadline 2026-12-22 14:35:00 UTC+00:00 · inherited from parent · reminders 0/6 delivered, next ideal remaining 5m",
     )
     expect(outcome.modelText).toContain("inherited from parent session ses_root")
     expect(outcome.record).toEqual(parentRecord)
@@ -263,7 +254,7 @@ describe("subagent inheritance and commands", () => {
 
   test("describeStatus exposes the same inherited status", async () => {
     const { runtime, store } = harness()
-    const record = createBudgetRecord(T0, 5 * MINUTE)
+    const record = createBudgetRecord(T0, 5 * MINUTE, 6)
     await store.set("ses_root", record)
     const resolved = { record, sourceSessionID: "ses_root", inherited: true }
     expect(describeStatus(resolved, T0 + 60_000, runtime().options)).toContain("inherited from parent")
@@ -275,13 +266,8 @@ describe("subagent inheritance and commands", () => {
     const outcome = await run("extend 2m", now)
     expect(outcome.description).toContain("now independent of the parent budget")
     expect(outcome.description).toContain("6m left of 7m")
-    expect(store.records.get("ses_child")).toEqual({
-      v: 1,
-      allocatedMs: 7 * MINUTE,
-      startedAt: T0,
-      deadlineAt: T0 + 7 * MINUTE,
-      updatedAt: now,
-    })
+    expect(outcome.description).toContain("reminders 0/6 delivered, next ideal remaining 7m")
+    expect(store.records.get("ses_child")).toEqual(extendBudgetRecord(parentRecord, 2 * MINUTE, now))
     // The parent's budget is untouched.
     expect(store.records.get("ses_root")).toEqual(parentRecord)
   })
@@ -295,7 +281,7 @@ describe("subagent inheritance and commands", () => {
     const { run, store } = harness({ sessionID: "ses_child", parents, records: { ses_root: parentRecord } })
     const now = T0 + 2 * MINUTE
     await run("10m", now)
-    expect(store.records.get("ses_child")).toEqual(createBudgetRecord(now, 10 * MINUTE))
+    expect(store.records.get("ses_child")).toEqual(createBudgetRecord(now, 10 * MINUTE, 6))
     expect(store.records.get("ses_root")).toEqual(parentRecord)
   })
 
@@ -321,5 +307,81 @@ describe("subagent inheritance and commands", () => {
       },
     })
     expect(outcome.description).toBe("Timebox: no active time budget for this session.")
+  })
+})
+
+describe("executeTimeboxCommand — scheduled reminders", () => {
+  test("defaults to 6 reminders and accepts --reminders N in any position", async () => {
+    {
+      const { run, store } = harness()
+      const outcome = await run("30m --reminders 4")
+      expect(outcome.description).toBe("Timebox set: 30m · 4 reminders every 7m 30s (ends 2026-12-22 15:00:00 UTC+00:00)")
+      expect(store.records.get("ses_root")?.reminder.count).toBe(4)
+      expect(outcome.modelText).toContain("4 reminders every 7m 30s")
+      expect(outcome.modelText).toContain("ideal remaining 30m, 22m 30s, 15m, 7m 30s")
+    }
+    {
+      const { run, store } = harness()
+      await run("--reminders=2 1h")
+      expect(store.records.get("ses_root")?.reminder.count).toBe(2)
+    }
+    for (const text of ["1h --reminders off", "1h --no-reminders", "set 1h --reminders 0"]) {
+      const { run, store } = harness()
+      const outcome = await run(text)
+      expect(outcome.description).toContain("reminders off")
+      expect(store.records.get("ses_root")?.reminder.count).toBe(0)
+    }
+  })
+
+  test("options.reminders is the default and the flag overrides it", async () => {
+    const { run, store } = harness({ options: { reminders: 3, timezone: "UTC" } })
+    const outcome = await run("1h")
+    expect(outcome.description).toContain("3 reminders every 20m")
+    expect(store.records.get("ses_root")?.reminder.count).toBe(3)
+    await run("1h --reminders 8", T0 + MINUTE)
+    expect(store.records.get("ses_root")?.reminder.count).toBe(8)
+  })
+
+  test("options.reminders 0 disables scheduled reminders unless the command enables them", async () => {
+    const { run, store } = harness({ options: { reminders: 0, timezone: "UTC" } })
+    const text = await run("45m")
+    expect(text.description).toContain("reminders off")
+    expect(store.records.get("ses_root")?.reminder.count).toBe(0)
+    expect((await run("45m --reminders 3", T0 + MINUTE)).description).toContain("3 reminders every 15m")
+    expect(store.records.get("ses_root")?.reminder.count).toBe(3)
+  })
+
+  test("rejects invalid reminder flag values and misplaced flags without changing state", async () => {
+    await expect(harness().run("30m --reminders 101")).rejects.toThrow("between 0 and 100")
+    await expect(harness().run("30m --reminders nope")).rejects.toThrow("must be an integer")
+    await expect(harness().run("30m --reminders")).rejects.toThrow("--reminders needs a value")
+    await expect(harness().run("30m --reminders 3 --reminders 4")).rejects.toThrow("only be given once")
+    await expect(harness().run("--reminders 3")).rejects.toThrow("needs a budget duration")
+    const { run, store } = harness({ records: { ses_root: createBudgetRecord(T0, HOUR, 6) } })
+    await expect(run("extend 5m --reminders 3")).rejects.toThrow("can only be used when setting a budget")
+    await expect(run("status --reminders 3")).rejects.toThrow("can only be used when setting a budget")
+    await expect(run("cancel --reminders 0")).rejects.toThrow("can only be used when setting a budget")
+    expect(store.records.get("ses_root")?.reminder.count).toBe(6)
+  })
+
+  test("status describes reminder progress, skips and completion", async () => {
+    const base = createBudgetRecord(T0, 2 * HOUR, 4)
+    const progressRecord: BudgetRecord = {
+      ...base,
+      reminder: { ...base.reminder, next: 3, delivered: [0, 2], skipped: [1] },
+    }
+    const { run } = harness({ records: { ses_root: progressRecord } })
+    const status = await run("status", T0 + 10 * MINUTE)
+    expect(status.description).toContain("reminders 2/4 delivered, 1 skipped, next ideal remaining 30m")
+
+    const completeRecord: BudgetRecord = {
+      ...base,
+      reminder: { ...base.reminder, next: 4, delivered: [0, 2, 3], skipped: [1] },
+    }
+    const complete = await harness({ records: { ses_root: completeRecord } }).run("status", T0 + 10 * MINUTE)
+    expect(complete.description).toContain("reminders 3/4 delivered, 1 skipped, schedule complete")
+
+    const off = await harness({ records: { ses_root: createBudgetRecord(T0, HOUR, 0) } }).run("status", T0)
+    expect(off.description).toContain("reminders off")
   })
 })

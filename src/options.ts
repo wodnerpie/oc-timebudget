@@ -7,6 +7,7 @@
  *     {
  *       "package": "oc-timebudget",
  *       "options": {
+ *         "reminders": 6,
  *         "thresholds": { "prioritize": 50, "verify": 80, "finalize": 95 },
  *         "hardStop": false,
  *         "timezone": "local",
@@ -20,6 +21,7 @@
  * Invalid values never break the plugin: each one is reported through the warn callback
  * (console.warn by default) and replaced with a safe default.
  */
+import { DEFAULT_REMINDERS, MAX_REMINDERS, MIN_REMINDERS } from "./scheduler.ts"
 
 export interface Thresholds {
   /** Consumed percentage at which guidance switches to "prioritize implementation and completion". */
@@ -31,6 +33,8 @@ export interface Thresholds {
 }
 
 export interface Options {
+  /** Default number of scheduled reminders per budget (including the initial one), 0 disables them. */
+  readonly reminders: number
   readonly thresholds: Thresholds
   /** When true, tool calls are rejected once the budget reaches 100% (default: false, guidance only). */
   readonly hardStop: boolean
@@ -43,6 +47,7 @@ export interface Options {
 export const DEFAULT_THRESHOLDS: Thresholds = { prioritize: 50, verify: 80, finalize: 95 }
 
 export const DEFAULT_OPTIONS: Options = {
+  reminders: DEFAULT_REMINDERS,
   thresholds: DEFAULT_THRESHOLDS,
   hardStop: false,
   timezone: "local",
@@ -115,6 +120,20 @@ export function normalizeOptions(raw: unknown, warn: Warner = console.warn): Opt
   }
   const thresholds = normalizeThresholds(raw.thresholds, warn)
 
+  let reminders = DEFAULT_OPTIONS.reminders
+  if (raw.reminders !== undefined) {
+    if (
+      typeof raw.reminders === "number" &&
+      Number.isInteger(raw.reminders) &&
+      raw.reminders >= MIN_REMINDERS &&
+      raw.reminders <= MAX_REMINDERS
+    ) {
+      reminders = raw.reminders
+    } else {
+      warn(`options.reminders must be an integer between ${MIN_REMINDERS} and ${MAX_REMINDERS}; using ${DEFAULT_OPTIONS.reminders}`)
+    }
+  }
+
   let hardStop = DEFAULT_OPTIONS.hardStop
   if (raw.hardStop !== undefined) {
     if (typeof raw.hardStop === "boolean") hardStop = raw.hardStop
@@ -128,5 +147,5 @@ export function normalizeOptions(raw: unknown, warn: Warner = console.warn): Opt
   }
 
   const timezone = normalizeTimezone(raw.timezone, warn)
-  return { thresholds, hardStop, timezone, inheritToSubagents }
+  return { reminders, thresholds, hardStop, timezone, inheritToSubagents }
 }

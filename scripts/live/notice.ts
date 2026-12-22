@@ -9,6 +9,19 @@ export function isBudgetNotice(text: string): boolean {
   return text.trimStart().startsWith(BUDGET_MARKER)
 }
 
+export interface ParsedReminder {
+  readonly ordinal: number
+  readonly count: number
+  readonly idealRemainingMs: number
+  readonly actualRemainingText: string
+  /** Signed actual remaining: negative when overtime, else remaining milliseconds. */
+  readonly actualRemainingMs: number
+  /** Positive = late, negative = early. */
+  readonly deltaMs: number
+  readonly deltaText: string
+  readonly skippedOrdinals: ReadonlyArray<number>
+}
+
 export interface ParsedNotice {
   readonly raw: string
   readonly allocated: string
@@ -25,6 +38,10 @@ export interface ParsedNotice {
   readonly elapsedMs: number
   readonly remainingMs: number
   readonly overMs: number
+  /** Present only when the inference delivered a scheduled reminder. */
+  readonly reminder?: ParsedReminder
+  /** 1-based reminder numbers the notice says were overtaken and not sent. */
+  readonly skippedOrdinals: ReadonlyArray<number>
 }
 
 /** Parse a formatted duration such as "1h 07m 46s", "4m", "45s", "500ms" into milliseconds. */
@@ -70,6 +87,48 @@ export function parseNotice(text: string): ParsedNotice {
   const guidance = blank === -1 ? "" : lines.slice(blank + 1).join("\n").trim()
   const inheritedFrom = /^Timer: inherited from parent session (\S+)/m.exec(text)?.[1]
   const overMatch = /over budget by ([^)]+)\)/.exec(remaining)
+
+  let reminder: ParsedReminder | undefined
+  const reminderLine = lines.find((line) => line.startsWith("Reminder: "))
+  if (reminderLine !== undefined) {
+    const match = /^Reminder: (\d+) of (\d+) delivered — ideal remaining (.+?); actual remaining (.+?); (on time|.+? early|.+? late)$/.exec(
+      reminderLine,
+    )
+    if (match === null) throw new Error(`unrecognized reminder line: ${reminderLine}`)
+    const deltaText = match[5]!
+    let deltaMs = 0
+    if (deltaText !== "on time") {
+      const delta = /^(.+?) (early|late)$/.exec(deltaText)
+      if (delta === null) throw new Error(`unrecognized reminder timing: ${deltaText}`)
+      deltaMs = displayToMs(delta[1]!) * (delta[2] === "early" ? -1 : 1)
+    }
+    const actualRemainingText = match[4]!
+    const actualOver = /^0s \(over budget by (.+)\)$/.exec(actualRemainingText)
+    const actualRemainingMs =
+      actualOver !== null ? -displayToMs(actualOver[1]!) : displayToMs(actualRemainingText)
+    reminder = {
+      ordinal: Number(match[1]),
+      count: Number(match[2]),
+      idealRemainingMs: displayToMs(match[3]!),
+      actualRemainingText,
+      actualRemainingMs,
+      deltaMs,
+      deltaText,
+      skippedOrdinals: [],
+    }
+  }
+  let skippedOrdinals: number[] = []
+  const skippedLine = /^Skipped reminders: ([^()]+?)(?: \(|$)/m.exec(text)
+  if (skippedLine !== null) {
+    skippedOrdinals = skippedLine[1]!
+      .split(",")
+      .map((part) => Number(part.trim()))
+      .filter((value) => Number.isInteger(value) && value > 0)
+  }
+  if (reminder !== undefined && skippedOrdinals.length > 0) {
+    reminder = { ...reminder, skippedOrdinals }
+  }
+
   return {
     raw: text,
     allocated,
@@ -86,5 +145,7 @@ export function parseNotice(text: string): ParsedNotice {
     elapsedMs: displayToMs(elapsed),
     remainingMs: displayToMs(remaining.split("(")[0] ?? "0s"),
     overMs: overMatch ? displayToMs(overMatch[1]!) : 0,
+    ...(reminder === undefined ? {} : { reminder }),
+    skippedOrdinals,
   }
 }

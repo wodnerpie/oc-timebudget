@@ -3,7 +3,7 @@
  *
  * V2 calls this directly from its command handler; V1 calls it from
  * `command.execute.before`. Both get the same deterministic parsing, timer math,
- * inheritance rules and human/model-facing messages.
+ * reminder planning metadata, inheritance rules and human/model-facing messages.
  */
 import {
   TIER_PHASE,
@@ -18,9 +18,17 @@ import {
 } from "./budget.ts"
 import { MAX_DURATION_MS, formatDuration, formatPercent, parseDuration } from "./duration.ts"
 import type { Options } from "./options.ts"
+import {
+  MAX_REMINDERS,
+  MIN_REMINDERS,
+  milestoneRemainingList,
+  milestoneRemainingMs,
+  type ReminderState,
+} from "./scheduler.ts"
 import { resolveBudget, type BudgetResolution, type BudgetStore } from "./store.ts"
 
-export const TIMEBOX_USAGE = "/timebox <duration> | /timebox extend <duration> | /timebox status | /timebox cancel"
+export const TIMEBOX_USAGE =
+  "/timebox <duration> [--reminders N] | /timebox extend <duration> | /timebox status | /timebox cancel"
 
 const HELP_WORDS = new Set(["help", "?", "-h", "--help", "usage"])
 const STATUS_WORDS = new Set(["status", "show", "info"])
@@ -57,6 +65,109 @@ export interface CommandOutcome {
   readonly record?: BudgetRecord
 }
 
+// ---- Reminder flag parsing ------------------------------------------------------------------
+
+function parseReminderValue(raw: string): number {
+  const value = raw.trim().toLowerCase()
+  if (value === "off" || value === "none" || value === "false") return 0
+  if (!/^\+?\d+$/.test(value)) {
+    throw new TimeboxCommandError(
+      `Timebox: --reminders must be an integer between ${MIN_REMINDERS} and ${MAX_REMINDERS} (or "off").`,
+    )
+  }
+  const count = Number(value)
+  if (!Number.isInteger(count) || count < MIN_REMINDERS || count > MAX_REMINDERS) {
+    throw new TimeboxCommandError(
+      `Timebox: --reminders must be between ${MIN_REMINDERS} and ${MAX_REMINDERS} (got ${raw.trim()}).`,
+    )
+  }
+  return count
+}
+
+interface ParsedArgs {
+  readonly text: string
+  /** Undefined when no --reminders flag was supplied. */
+  readonly reminders?: number
+}
+
+/** Pull `--reminders N`, `--reminders=N` or `--no-reminders` out of the argument string. */
+function extractReminderFlag(raw: string): ParsedArgs {
+  const tokens = raw.trim() === "" ? [] : raw.trim().split(/\s+/)
+  const kept: string[] = []
+  let reminders: number | undefined
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index]!
+    if (token === "--no-reminders") {
+      if (reminders !== undefined) throw new TimeboxCommandError("Timebox: --reminders may only be given once.")
+      reminders = 0
+      continue
+    }
+    if (token === "--reminders" || token.startsWith("--reminders=")) {
+      if (reminders !== undefined) throw new TimeboxCommandError("Timebox: --reminders may only be given once.")
+      let value: string | undefined
+      if (token === "--reminders") {
+        value = tokens[++index]
+        if (value === undefined || value.startsWith("--")) {
+          throw new TimeboxCommandError(
+            "Timebox: --reminders needs a value, for example /timebox 30m --reminders 6 (or --reminders off).",
+          )
+        }
+      } else {
+        value = token.slice("--reminders=".length)
+        if (value === "") {
+          throw new TimeboxCommandError(
+            "Timebox: --reminders needs a value, for example /timebox 30m --reminders 6 (or --reminders off).",
+          )
+        }
+      }
+      reminders = parseReminderValue(value)
+      continue
+    }
+    kept.push(token)
+  }
+  return { text: kept.join(" "), reminders }
+}
+
+// ---- Reminder descriptions ------------------------------------------------------------------
+
+/** Human summary of reminder cadence at creation: "6 reminders every 5m", "reminders off", … */
+export function describeReminderPlan(allocatedMs: number, reminder: ReminderState): string {
+  const count = reminder.count
+  if (count <= 0) return "reminders off"
+  if (count === 1) return "1 reminder at start"
+  const cadence = allocatedMs / count
+  return `${count} reminders every ${formatDuration(cadence)}`
+}
+
+function idealRemainingListText(allocatedMs: number, count: number): string {
+  if (count === 1) return `${formatDuration(allocatedMs)} remaining at activation`
+  if (count <= 12) {
+    return `ideal remaining ${milestoneRemainingList(allocatedMs, count)
+      .map((ms) => formatDuration(Math.round(ms)))
+      .join(", ")}`
+  }
+  return `ideal interval ${formatDuration(allocatedMs / count)}`
+}
+
+/** Progress summary used in status/help/extend descriptions and model text. */
+export function describeReminderProgress(record: BudgetRecord): string {
+  const reminder = record.reminder
+  if (reminder.count <= 0) return "reminders off"
+  const delivered = reminder.delivered.length
+  const skipped = reminder.skipped.length
+  let text = `reminders ${delivered}/${reminder.count} delivered`
+  if (skipped > 0) text += `, ${skipped} skipped`
+  if (reminder.next >= reminder.count) {
+    text += ", schedule complete"
+  } else {
+    const idealRemaining = milestoneRemainingMs(record.allocatedMs, reminder.count, reminder.next) ?? 0
+    text += `, next ideal remaining ${formatDuration(idealRemaining)}`
+  }
+  return text
+}
+
+// ---- Command helpers ------------------------------------------------------------------------
+
 function remainingPhrase(snapshot: BudgetSnapshot): string {
   if (snapshot.overMs > 0) return `over budget by ${formatDuration(snapshot.overMs)}`
   return `${formatDuration(snapshot.remainingMs)} left`
@@ -68,10 +179,11 @@ export function describeStatus(resolution: BudgetResolution, now: number, option
   const tier = tierFor(snapshot, options.thresholds)
   const deadline = formatZonedDateTime(resolution.record.deadlineAt, options.timezone)
   const inherited = resolution.inherited ? " · inherited from parent" : ""
+  const reminders = ` · ${describeReminderProgress(resolution.record)}`
   if (tier === "exhausted") {
-    return `EXHAUSTED — ${remainingPhrase(snapshot)} (${formatPercent(snapshot.consumedPercent)} used) · deadline ${deadline}${inherited}`
+    return `EXHAUSTED — ${remainingPhrase(snapshot)} (${formatPercent(snapshot.consumedPercent)} used) · deadline ${deadline}${inherited}${reminders}`
   }
-  return `${remainingPhrase(snapshot)} of ${formatDuration(snapshot.allocatedMs)} (${formatPercent(snapshot.consumedPercent)} used) · deadline ${deadline}${inherited}`
+  return `${remainingPhrase(snapshot)} of ${formatDuration(snapshot.allocatedMs)} (${formatPercent(snapshot.consumedPercent)} used) · deadline ${deadline}${inherited}${reminders}`
 }
 
 function modelStatus(resolution: BudgetResolution, now: number, options: Options): string {
@@ -86,7 +198,8 @@ function modelStatus(resolution: BudgetResolution, now: number, options: Options
     `remaining ${snapshot.overMs > 0 ? `0s (over budget by ${formatDuration(snapshot.overMs)})` : formatDuration(snapshot.remainingMs)}`,
     `consumed ${formatPercent(snapshot.consumedPercent)}`,
     `deadline ${formatDeadline(resolution.record.deadlineAt, options.timezone)}`,
-    `phase ${TIER_PHASE[tier]}${inherited}.`,
+    `phase ${TIER_PHASE[tier]}`,
+    describeReminderProgress(resolution.record) + inherited + ".",
   ].join(", ")
 }
 
@@ -95,34 +208,60 @@ async function resolve(runtime: CommandRuntime): Promise<BudgetResolution | unde
 }
 
 export async function executeTimeboxCommand(rawArgs: string, runtime: CommandRuntime): Promise<CommandOutcome> {
-  const args = String(rawArgs ?? "").trim()
-  if (args === "") return help(runtime)
+  const parsed = extractReminderFlag(String(rawArgs ?? ""))
+  const args = parsed.text
+  const reminderFlagGiven = parsed.reminders !== undefined
+  if (args === "") {
+    if (reminderFlagGiven) {
+      throw new TimeboxCommandError(
+        "Timebox: --reminders needs a budget duration, for example /timebox 30m --reminders 6.",
+      )
+    }
+    return help(runtime)
+  }
   const tokens = args.split(/\s+/)
   const head = tokens[0]!.toLowerCase()
   const rest = tokens.slice(1).join(" ")
 
+  const rejectReminderFlag = () => {
+    if (reminderFlagGiven) {
+      throw new TimeboxCommandError(
+        "Timebox: --reminders can only be used when setting a budget, for example /timebox 30m --reminders 6.",
+      )
+    }
+  }
+
   if (HELP_WORDS.has(head)) {
+    rejectReminderFlag()
     if (tokens.length > 1) throw new TimeboxCommandError(`Timebox: help takes no arguments. Usage: ${TIMEBOX_USAGE}`)
     return help(runtime)
   }
   if (STATUS_WORDS.has(head)) {
+    rejectReminderFlag()
     if (tokens.length > 1) throw new TimeboxCommandError(`Timebox: status takes no arguments. Usage: ${TIMEBOX_USAGE}`)
     return status(runtime)
   }
   if (CANCEL_WORDS.has(head)) {
+    rejectReminderFlag()
     if (tokens.length > 1) throw new TimeboxCommandError(`Timebox: cancel takes no arguments. Usage: ${TIMEBOX_USAGE}`)
     return cancel(runtime)
   }
-  if (EXTEND_WORDS.has(head)) return extend(rest, runtime)
-  if (SET_WORDS.has(head)) return set(rest, runtime)
-  if (head.startsWith("+") && head.length > 1) return extend(args.slice(1), runtime)
-  // Anything else must be a duration for a fresh budget: `/timebox 3h`, `/timebox 1h 30m`, `/timebox 90m`.
-  return set(args, runtime)
+  if (EXTEND_WORDS.has(head)) {
+    rejectReminderFlag()
+    return extend(rest, runtime)
+  }
+  if (SET_WORDS.has(head)) return set(rest, runtime, parsed.reminders)
+  if (head.startsWith("+") && head.length > 1) {
+    rejectReminderFlag()
+    return extend(args.slice(1), runtime)
+  }
+  // Anything else must be a duration for a fresh budget: `/timebox 30m --reminders 6`, `/timebox 1h 30m`, …
+  return set(args, runtime, parsed.reminders)
 }
 
 async function help(runtime: CommandRuntime): Promise<CommandOutcome> {
   const resolution = await resolve(runtime)
-  const example = "Examples: /timebox 3h · /timebox extend 30m · /timebox status · /timebox cancel"
+  const example = "Examples: /timebox 30m --reminders 6 · /timebox extend 10m · /timebox status · /timebox cancel"
   return {
     action: "help",
     description: resolution
@@ -151,22 +290,25 @@ async function status(runtime: CommandRuntime): Promise<CommandOutcome> {
   }
 }
 
-async function set(durationText: string, runtime: CommandRuntime): Promise<CommandOutcome> {
+async function set(durationText: string, runtime: CommandRuntime, reminderFlag: number | undefined): Promise<CommandOutcome> {
   const parsed = parseDuration(durationText)
   if (!parsed.ok) {
     throw new TimeboxCommandError(
       durationText === ""
-        ? `Timebox: a duration is required. Usage: /timebox <duration> (e.g. /timebox 3h).`
+        ? `Timebox: a duration is required. Usage: /timebox <duration> [--reminders N] (e.g. /timebox 30m --reminders 6).`
         : `Timebox: ${parsed.error}`,
     )
   }
-  const record = createBudgetRecord(runtime.now, parsed.ms)
+  const reminderCount = reminderFlag ?? runtime.options.reminders
+  const record = createBudgetRecord(runtime.now, parsed.ms, reminderCount)
   await runtime.store.set(runtime.sessionID, record)
   const allocated = formatDuration(record.allocatedMs)
+  const plan = describeReminderPlan(record.allocatedMs, record.reminder)
+  const idealList = record.reminder.count > 0 ? ` (${idealRemainingListText(record.allocatedMs, record.reminder.count)})` : ""
   return {
     action: "set",
-    description: `Timebox set: ${allocated} (ends ${formatZonedDateTime(record.deadlineAt, runtime.options.timezone)})`,
-    modelText: `[TIMEBOX] Time budget set: allocated ${allocated}, deadline ${formatDeadline(record.deadlineAt, runtime.options.timezone)}. The host injects updated remaining-time guidance before every model call.`,
+    description: `Timebox set: ${allocated} · ${plan} (ends ${formatZonedDateTime(record.deadlineAt, runtime.options.timezone)})`,
+    modelText: `[TIMEBOX] Time budget set: allocated ${allocated}, deadline ${formatDeadline(record.deadlineAt, runtime.options.timezone)}. ${plan}${idealList}. The host injects updated remaining-time guidance before every model call.`,
     record,
   }
 }
@@ -183,7 +325,7 @@ async function extend(durationText: string, runtime: CommandRuntime): Promise<Co
   const resolution = await resolve(runtime)
   if (resolution === undefined) {
     throw new TimeboxCommandError(
-      `Timebox: no active time budget to extend. Start one with /timebox <duration> (e.g. /timebox 3h).`,
+      `Timebox: no active time budget to extend. Start one with /timebox <duration> (e.g. /timebox 30m).`,
     )
   }
   const base = resolution.record
@@ -199,10 +341,11 @@ async function extend(durationText: string, runtime: CommandRuntime): Promise<Co
   const delta = formatDuration(parsed.ms)
   const deadline = formatZonedDateTime(next.deadlineAt, runtime.options.timezone)
   const note = resolution.inherited ? " · now independent of the parent budget" : ""
+  const reminders = ` · ${describeReminderProgress(next)}`
   return {
     action: "extend",
-    description: `Timebox extended by ${delta}: ${remainingPhrase(snapshot)} of ${formatDuration(next.allocatedMs)} (${formatPercent(snapshot.consumedPercent)} used) · deadline ${deadline}${note}`,
-    modelText: `[TIMEBOX] Time budget extended by ${delta}: allocated ${formatDuration(next.allocatedMs)}, remaining ${snapshot.overMs > 0 ? `0s (over budget by ${formatDuration(snapshot.overMs)})` : formatDuration(snapshot.remainingMs)}, consumed ${formatPercent(snapshot.consumedPercent)}, deadline ${formatDeadline(next.deadlineAt, runtime.options.timezone)}.${resolution.inherited ? " This session now has its own copy of the inherited budget." : ""}`,
+    description: `Timebox extended by ${delta}: ${remainingPhrase(snapshot)} of ${formatDuration(next.allocatedMs)} (${formatPercent(snapshot.consumedPercent)} used) · deadline ${deadline}${reminders}${note}`,
+    modelText: `[TIMEBOX] Time budget extended by ${delta}: allocated ${formatDuration(next.allocatedMs)}, remaining ${snapshot.overMs > 0 ? `0s (over budget by ${formatDuration(snapshot.overMs)})` : formatDuration(snapshot.remainingMs)}, consumed ${formatPercent(snapshot.consumedPercent)}, deadline ${formatDeadline(next.deadlineAt, runtime.options.timezone)}. ${describeReminderProgress(next)}.${resolution.inherited ? " This session now has its own copy of the inherited budget." : ""}`,
     record: next,
   }
 }

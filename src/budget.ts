@@ -7,10 +7,18 @@
  */
 import { formatDuration, formatPercent } from "./duration.ts"
 import type { Thresholds } from "./options.ts"
+import {
+  cloneReminderState,
+  createReminderState,
+  isReminderState,
+  timingPhrase,
+  type ReminderDelivery,
+  type ReminderState,
+} from "./scheduler.ts"
 
-export const RECORD_VERSION = 1 as const
+export const RECORD_VERSION = 2 as const
 
-/** Durable timer state for one session. All times are absolute epoch milliseconds from the system clock. */
+/** Durable timer + reminder state for one session. All times are absolute epoch milliseconds from the system clock. */
 export interface BudgetRecord {
   readonly v: typeof RECORD_VERSION
   /** Total allocated time. Grows when the budget is extended. */
@@ -21,15 +29,18 @@ export interface BudgetRecord {
   readonly deadlineAt: number
   /** Epoch ms of the last create/extend operation. */
   readonly updatedAt: number
+  /** Predictive reminder schedule, delivery progress and rolling observations. */
+  readonly reminder: ReminderState
 }
 
-export function createBudgetRecord(now: number, allocatedMs: number): BudgetRecord {
+export function createBudgetRecord(now: number, allocatedMs: number, reminderCount = 0): BudgetRecord {
   return {
     v: RECORD_VERSION,
     allocatedMs,
     startedAt: now,
     deadlineAt: now + allocatedMs,
     updatedAt: now,
+    reminder: createReminderState(reminderCount),
   }
 }
 
@@ -41,6 +52,7 @@ export function extendBudgetRecord(record: BudgetRecord, deltaMs: number, now: n
     startedAt: record.startedAt,
     deadlineAt: record.startedAt + allocatedMs,
     updatedAt: now,
+    reminder: cloneReminderState(record.reminder),
   }
 }
 
@@ -48,17 +60,40 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value)
 }
 
-/** Validate a JSON value read back from storage. Malformed records are treated as absent, never half-applied. */
-export function isBudgetRecord(value: unknown): value is BudgetRecord {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false
-  const record = value as Record<string, unknown>
-  if (record.v !== RECORD_VERSION) return false
+function validTimerFields(record: Record<string, unknown>, version: number): boolean {
+  if (record.v !== version) return false
   if (!isFiniteNumber(record.allocatedMs) || record.allocatedMs <= 0) return false
   if (!isFiniteNumber(record.startedAt) || record.startedAt <= 0) return false
   if (!isFiniteNumber(record.deadlineAt) || record.deadlineAt <= 0) return false
   if (!isFiniteNumber(record.updatedAt) || record.updatedAt < 0) return false
   if (record.deadlineAt !== record.startedAt + record.allocatedMs) return false
   return true
+}
+
+/** Validate a stored V2 record. Malformed records are treated as absent, never half-applied. */
+export function isBudgetRecord(value: unknown): value is BudgetRecord {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false
+  const record = value as Record<string, unknown>
+  return validTimerFields(record, RECORD_VERSION) && isReminderState(record.reminder)
+}
+
+/**
+ * Decode stored timer JSON. V1 records (pre-reminders) still load as V2 with scheduled
+ * reminders disabled, so existing deadlines keep counting after an upgrade.
+ */
+export function decodeBudgetRecord(value: unknown): BudgetRecord | undefined {
+  if (isBudgetRecord(value)) return value
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  if (!validTimerFields(record, 1)) return undefined
+  return {
+    v: RECORD_VERSION,
+    allocatedMs: record.allocatedMs as number,
+    startedAt: record.startedAt as number,
+    deadlineAt: record.deadlineAt as number,
+    updatedAt: record.updatedAt as number,
+    reminder: createReminderState(0),
+  }
 }
 
 /** A budget evaluated at one instant of the system clock. */
@@ -194,6 +229,8 @@ export interface RenderBudgetNoticeInput {
   readonly timezone: string
   /** Parent session id when this session inherited its deadline instead of owning a timer. */
   readonly inheritedFrom?: string
+  /** Set only on the inference that delivers a scheduled reminder. */
+  readonly reminder?: ReminderDelivery
 }
 
 /**
@@ -201,7 +238,7 @@ export interface RenderBudgetNoticeInput {
  * All fields come from the snapshot computed from the real system clock.
  */
 export function renderBudgetNotice(input: RenderBudgetNoticeInput): string {
-  const { snapshot, thresholds, hardStop, timezone, inheritedFrom } = input
+  const { snapshot, thresholds, hardStop, timezone, inheritedFrom, reminder } = input
   const tier = tierFor(snapshot, thresholds)
   const hardStopActive = hardStop && tier === "exhausted"
   const remaining =
@@ -224,6 +261,15 @@ export function renderBudgetNotice(input: RenderBudgetNoticeInput): string {
     `Budget consumed: ${formatPercent(snapshot.consumedPercent)}`,
     `Deadline: ${formatDeadline(snapshot.deadlineAt, timezone)}${deadlineSuffix}`,
   ]
+  if (reminder !== undefined) {
+    lines.push(
+      `Reminder: ${reminder.ordinal} of ${reminder.count} delivered — ideal remaining ${formatDuration(reminder.idealRemainingMs)}; actual remaining ${remaining}; ${timingPhrase(reminder.deltaMs)}`,
+    )
+    if (reminder.skippedIndices.length > 0) {
+      const skipped = reminder.skippedIndices.map((index) => index + 1).join(", ")
+      lines.push(`Skipped reminders: ${skipped} (overtaken during a long step; not sent)`)
+    }
+  }
   if (inheritedFrom !== undefined) {
     lines.push(`Timer: inherited from parent session ${inheritedFrom} (shared start time and deadline)`)
   }
