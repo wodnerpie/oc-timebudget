@@ -33,7 +33,10 @@ function parsePluginSource(raw: string | undefined): ScenarioPluginSource | unde
   if (raw === undefined || raw === "config") return undefined
   if (raw === "discovered") return "discovered"
   if (raw.startsWith("install:")) return { install: raw.slice("install:".length) }
-  throw new Error(`--plugin-source must be "config", "discovered" or "install:<spec>" (got ${JSON.stringify(raw)})`)
+  if (raw.startsWith("package:")) return { packageSpec: raw.slice("package:".length) }
+  throw new Error(
+    `--plugin-source must be "config", "discovered", "install:<spec>" or "package:<spec>" (got ${JSON.stringify(raw)})`,
+  )
 }
 
 function parseArgs(argv: readonly string[]): CliArgs {
@@ -59,7 +62,7 @@ function parseArgs(argv: readonly string[]): CliArgs {
       keep = true
     } else if (arg === "--help" || arg === "-h") {
       console.log(
-        "Usage: bun run scripts/validate-live.ts [--bin <opencode>] [--only <scenario,...>] [--plugin-source config|discovered|install:<spec>] [--keep]",
+        "Usage: bun run scripts/validate-live.ts [--bin <opencode>] [--only <scenario,...>] [--plugin-source config|discovered|install:<spec>|package:<spec>] [--keep]",
       )
       process.exit(0)
     }
@@ -561,8 +564,9 @@ const scenarioCommands: Scenario = {
       checkEqual(env.budgetRequests(sid).length, 0, "no budget inference yet")
 
       // 3. Set, extend and status run without model calls.
-      const setAt = Date.now()
+      const setStarted = Date.now()
       checkEqual((await env.timebox(sid, "30m")).status, 204, "set 30m")
+      const setAt = Math.floor((setStarted + Date.now()) / 2)
       checkEqual((await env.timebox(sid, "extend 15m")).status, 204, "extend 15m")
       checkEqual((await env.timebox(sid, "status")).status, 204, "status")
       await Bun.sleep(300)
@@ -598,8 +602,9 @@ const scenarioCommands: Scenario = {
       check(synth.some((line) => line.startsWith("Timebox: ") && line.includes("of 45m")), "status notice persisted")
 
       // 6. Setting again starts a fresh 2m budget with a new deadline.
-      const resetAt = Date.now()
+      const resetStarted = Date.now()
       checkEqual((await env.timebox(sid, "2m")).status, 204, "reset to 2m")
+      const resetAt = Math.floor((resetStarted + Date.now()) / 2)
       await env.runPrompt(sid, "Reset check")
       const reset = env.notices(sid)
       checkEqual(reset.length, 2, "budgeted inference count after reset")
@@ -744,8 +749,9 @@ const scenarioCustom: Scenario = {
       await env.start()
       env.mock.handler = async (req) => (isBudgetNotice(req.lastText) ? text("working") : text("auxiliary"))
       const sid = await env.createSession("custom options session")
-      const setAt = Date.now()
+      const setRequestedAt = Date.now()
       checkEqual((await env.timebox(sid, "20s")).status, 204, "set 20s budget")
+      const setCompletedAt = Date.now()
       await Bun.sleep(2_600)
       await env.runPrompt(sid, "Check custom threshold")
 
@@ -763,8 +769,13 @@ const scenarioCustom: Scenario = {
         "custom-threshold guidance should be the prioritize tier",
       )
       check(notice.deadline.includes("UTC-05:00"), `deadline should use America/New_York offset, got ${notice.deadline}`)
-      const gap = Math.abs(Date.parse(notice.deadlineIso) - (setAt + 20_000))
-      check(gap < 3_000, `deadline should be ~setAt+20s (off by ${gap}ms)`)
+      const deadlineMs = Date.parse(notice.deadlineIso)
+      // The timer starts when the command is applied, between request start and completion
+      // (first-time package installation can make that gap noticeable).
+      check(
+        deadlineMs >= setRequestedAt + 20_000 - 50 && deadlineMs <= setCompletedAt + 20_000 + 50,
+        `deadline should be ~command time + 20s (deadline ${notice.deadlineIso}, requested ${new Date(setRequestedAt).toISOString()}, completed ${new Date(setCompletedAt).toISOString()})`,
+      )
       assertNoPersistedCountdown(await env.context(sid))
 
       return `thresholds 10/20/30 honored (consumed ${notice.consumed} -> prioritize); deadline ${notice.deadline}`

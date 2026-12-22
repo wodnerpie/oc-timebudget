@@ -187,7 +187,7 @@ Verified live on 2026-12-22:
 - **OpenCode 2.5.1** CLI server: 9/9 scenarios pass.
 - **OpenCode 2.6.7** bundled server (`opencode-cli.exe` from OpenCode Desktop): 9/9 scenarios pass.
 - **OpenCode 1.19.6**: V1 live smoke passes — command registration and execution, per-call notice injection through `experimental.chat.messages.transform`, no persisted countdowns (checked through the V1 messages API), file-state survival across a V1 server restart, and hard-stop blocking/lifting through `tool.execute.before`.
-- **Install modes**: configured local directory (all scenarios), global auto-discovery copy under `~/.config/opencode/plugins/oc-timebudget`, and a real `opencode plugin add github:wodnerpie/oc-timebudget` install, each exercised end to end through the live `commands` scenario (`bun run validate --only commands --plugin-source install:github:wodnerpie/oc-timebudget`, or `--plugin-source discovered` or the default `--plugin-source config`).
+- **Install modes**: configured local directory (all scenarios), a global auto-discovery copy under `~/.config/opencode/plugins/oc-timebudget`, a real `opencode plugin add github:wodnerpie/oc-timebudget` install, and the README's object form `{ "package": "github:wodnerpie/oc-timebudget", "options": { ... } }` (exercised with `custom-thresholds-timezone`, so the options are verified too). Reproduce with `bun run validate --only commands --plugin-source install:github:wodnerpie/oc-timebudget`, `--plugin-source discovered`, or `bun run validate --only custom-thresholds-timezone --plugin-source package:github:wodnerpie/oc-timebudget`.
 
 ## Notes and limits
 

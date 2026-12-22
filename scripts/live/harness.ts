@@ -12,7 +12,11 @@ import { isBudgetNotice, parseNotice, type ParsedNotice } from "./notice.ts"
 
 export type ScenarioProtocol = "openai-compatible" | "anthropic"
 
-export type ScenarioPluginSource = "config" | "discovered" | { readonly install: string }
+export type ScenarioPluginSource =
+  | "config"
+  | "discovered"
+  | { readonly install: string }
+  | { readonly packageSpec: string }
 
 export interface ScenarioEnvOptions {
   readonly name: string
@@ -106,7 +110,7 @@ export class ScenarioEnv {
       await fs.copyFile(path.join(this.pluginPath, "package.json"), path.join(target, "package.json"))
       await fs.copyFile(path.join(this.pluginPath, "index.ts"), path.join(target, "index.ts"))
       await fs.cp(path.join(this.pluginPath, "src"), path.join(target, "src"), { recursive: true })
-    } else if (typeof this.pluginSource === "object") {
+    } else if (typeof this.pluginSource === "object" && "install" in this.pluginSource) {
       // Real global install through OpenCode's own plugin manager.
       const install = Bun.spawn([this.bin, "plugin", "add", this.pluginSource.install], {
         cwd: this.projectDir,
@@ -131,10 +135,15 @@ export class ScenarioEnv {
     }
 
     const pluginEntry: Record<string, unknown> = {
-      package: this.pluginPath.replaceAll("\\", "/"),
+      package:
+        typeof this.pluginSource === "object" && "packageSpec" in this.pluginSource
+          ? this.pluginSource.packageSpec
+          : this.pluginPath.replaceAll("\\", "/"),
       ...(this.pluginOptions === undefined ? {} : { options: this.pluginOptions }),
     }
-    const plugins = installedPlugins ?? (this.pluginSource === "discovered" ? [] : [pluginEntry])
+    const plugins =
+      installedPlugins ??
+      (this.pluginSource === "discovered" ? [] : [pluginEntry])
     const config = {
       $schema: "https://opencode.ai/config.json",
       model: anthropic ? "mock-anthropic/claude-test-1" : "mock/mock-model",
