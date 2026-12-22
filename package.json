@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json.schemastore.org/package.json",
+  "name": "oc-timebudget",
+  "version": "0.1.0",
+  "description": "OpenCode plugin: gives agents continuous awareness of their remaining time budget through adaptive, late-injected context and zero extra LLM calls.",
+  "type": "module",
+  "license": "MIT",
+  "author": "wodnerpie",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wodnerpie/oc-timebudget.git"
+  },
+  "homepage": "https://github.com/wodnerpie/oc-timebudget#readme",
+  "bugs": {
+    "url": "https://github.com/wodnerpie/oc-timebudget/issues"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "timebox",
+    "time-budget",
+    "deadline",
+    "countdown",
+    "agent"
+  ],
+  "files": [
+    "index.ts",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "main": "./index.ts",
+  "exports": {
+    ".": "./index.ts",
+    "./server": "./index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "validate": "bun run scripts/validate-live.ts",
+    "validate:v1": "bun run scripts/validate-v1-live.ts"
+  },
+  "dependencies": {
+    "@opencode/plugin": ">=2.5.1 <3"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.14",
+    "@types/node": "^22",
+    "typescript": "^5"
+  }
+}
