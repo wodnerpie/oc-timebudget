@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
+import { createBudgetRecord } from "../src/budget.ts"
 import { createV1Server, type V1Hooks, type V1PluginInput } from "../src/v1.ts"
+import { createV1FileStore } from "../src/v1-store.ts"
 
 const originalStateEnv = process.env.OPENCODE_TIMEBOX_STATE
 let dir: string
@@ -148,10 +150,15 @@ describe("V1 adapter — message transform", () => {
 
     // Nothing about the notice is persisted to the state file.
     expect(await fs.readFile(stateFile, "utf8")).not.toContain("[TIME BUDGET]")
-    // Re-running against a fresh copy of the same stored history yields one notice again (no accumulation).
+    // Re-running against a fresh copy of the same stored history yields NO injection: the
+    // next milestone (ideal remaining 2h30m) is not due yet. Observations still persist.
     const second = chat("ses_a")
     await hooks["experimental.chat.messages.transform"]!({}, second)
-    expect(second.messages.length).toBe(2)
+    expect(second.messages.length).toBe(1)
+    expect(JSON.stringify(second)).not.toContain("[TIME BUDGET]")
+    const state = await readState()
+    expect(state.sessions.ses_a.schedules.ses_a.next).toBe(1)
+    expect(state.sessions.ses_a.schedules.ses_a.stats.interval.n).toBe(1)
   })
 
   test("does nothing for sessions without a budget and skips messages without a session id", async () => {
@@ -166,15 +173,17 @@ describe("V1 adapter — message transform", () => {
     expect(noSession.messages.length).toBe(1)
   })
 
-  test("subagent sessions inherit the parent deadline without resetting it", async () => {
+  test("subagent sessions inherit the parent deadline without resetting it and get their own schedule", async () => {
     const now = Date.now()
     await writeState({
       ses_parent: {
-        v: 1,
+        v: 3,
         allocatedMs: 5 * 60_000,
         startedAt: now - 60_000,
         deadlineAt: now + 4 * 60_000,
         updatedAt: now - 60_000,
+        reminderCount: 6,
+        schedules: {},
       },
     })
     const hooks = createV1Server(inputWithParents({ ses_child: "ses_parent" }), { timezone: "UTC" })
@@ -183,9 +192,19 @@ describe("V1 adapter — message transform", () => {
     const text = noticeText(output.messages)
     expect(text).toContain("Allocated: 5m")
     expect(text).toContain("Timer: inherited from parent session ses_parent")
+    // The child has its own fresh schedule over the inherited timeline: at 1m elapsed with a
+    // 50s cadence it delivers milestone 2 and skips the already-overtaken initial milestone.
+    expect(text).toContain("Reminder: 2 of 6 delivered — ideal remaining 4m 10s")
+    expect(text).toContain("Skipped reminders: 1 (overtaken during a long step; not sent)")
     // Elapsed is already at least a minute: the timer was not restarted for the child.
     expect(text).not.toContain("Elapsed: 0s")
     expect(text).toContain("Remaining: 3m 5")
+    // The child's schedule is stored under the child id; no parent schedule was consumed.
+    const state = await readState()
+    expect(state.sessions.ses_parent.schedules.ses_child.next).toBe(2)
+    expect(state.sessions.ses_parent.schedules.ses_child.delivered).toEqual([1])
+    expect(state.sessions.ses_parent.schedules.ses_child.skipped).toEqual([0])
+    expect(state.sessions.ses_parent.schedules.ses_parent).toBeUndefined()
   })
 
   test("V1 state is durable across adapter instances (restart) and corrupt files are tolerated", async () => {
@@ -212,20 +231,34 @@ describe("V1 adapter — hard stop", () => {
       ses_a: { v: 1, allocatedMs: 1_000, startedAt: now - 5_000, deadlineAt: now - 4_000, updatedAt: now - 5_000 },
     })
 
-    const guideOnly = createV1Server(inputWithParents(), { timezone: "UTC" })
+    const guideOnly = createV1Server(inputWithParents(), { timezone: "UTC", expirationNotice: true })
     expect(typeof guideOnly["tool.execute.before"]).toBe("function")
     const output = chat("ses_a")
     await guideOnly["experimental.chat.messages.transform"]!({}, output)
     const notice = noticeText(output.messages)
     expect(notice).toContain("Phase: budget exhausted")
     expect(notice).toContain("Stop further unnecessary work")
+    expect(notice).toContain("Expiration: final time-budget expiration notice")
     expect(notice).not.toContain("Hard stop:")
     // Default mode guides only; the tool hook still exists for timing observation but does not block.
     await expect(
       guideOnly["tool.execute.before"]!({ tool: "shell", sessionID: "ses_a", callID: "call_0" }, { args: {} }),
     ).resolves.toBeUndefined()
 
-    const hardStop = createV1Server(inputWithParents(), { timezone: "UTC", hardStop: true })
+    // The final expiration notice is delivered once, outside the reminder count.
+    const again = chat("ses_a")
+    await guideOnly["experimental.chat.messages.transform"]!({}, again)
+    expect(again.messages.length).toBe(1)
+
+    // Fresh state for the hard-stop server (the expiration flag above was persisted).
+    await writeState({
+      ses_a: { v: 1, allocatedMs: 1_000, startedAt: now - 5_000, deadlineAt: now - 4_000, updatedAt: now - 5_000 },
+    })
+    const hardStop = createV1Server(inputWithParents(), {
+      timezone: "UTC",
+      hardStop: true,
+      expirationNotice: true,
+    })
     const hardNotice = chat("ses_a")
     await hardStop["experimental.chat.messages.transform"]!({}, hardNotice)
     expect(noticeText(hardNotice.messages)).toContain("Hard stop: ACTIVE")
@@ -263,20 +296,21 @@ describe("V1 adapter — predictive reminders and measurements", () => {
     )
 
     const state = await readState()
-    expect(state.sessions.ses_a.v).toBe(2)
-    expect(state.sessions.ses_a.reminder.count).toBe(6)
-    expect(state.sessions.ses_a.reminder.next).toBe(1)
-    expect(state.sessions.ses_a.reminder.delivered).toEqual([0])
+    expect(state.sessions.ses_a.v).toBe(3)
+    expect(state.sessions.ses_a.reminderCount).toBe(6)
+    expect(state.sessions.ses_a.schedules.ses_a.next).toBe(1)
+    expect(state.sessions.ses_a.schedules.ses_a.delivered).toEqual([0])
     // Countdown lines are model-context only, never state.
     expect(await fs.readFile(stateFile, "utf8")).not.toContain("[TIME BUDGET]")
 
-    // Immediately calling again must not deliver the next milestone early (or duplicate the first).
+    // Immediately calling again must not deliver the next milestone early, duplicate the first,
+    // or inject any notice at all: the full notice appears only when a reminder is due.
     const second = chat("ses_a")
     await hooks["experimental.chat.messages.transform"]!({}, second)
-    const text2 = noticeText(second.messages)
-    expect(text2).not.toContain("Reminder:")
-    expect(text2).not.toContain("Reminder: 1 of 6")
-    expect((await readState()).sessions.ses_a.reminder.next).toBe(1)
+    expect(second.messages.length).toBe(1)
+    expect(JSON.stringify(second)).not.toContain("[TIME BUDGET]")
+    expect(JSON.stringify(second)).not.toContain("Reminder:")
+    expect((await readState()).sessions.ses_a.schedules.ses_a.next).toBe(1)
   })
 
   test("tool hooks and message events feed the rolling statistics persisted with the timer", async () => {
@@ -301,7 +335,7 @@ describe("V1 adapter — predictive reminders and measurements", () => {
     })
     await hooks["experimental.chat.messages.transform"]!({}, chat("ses_a"))
     const state = await readState()
-    const stats = state.sessions.ses_a.reminder.stats
+    const stats = state.sessions.ses_a.schedules.ses_a.stats
     expect(stats.inference.n).toBe(1)
     expect(stats.inference.mean).toBe(50)
     expect(stats.toolCall.n).toBe(1)
@@ -321,6 +355,96 @@ describe("V1 adapter — predictive reminders and measurements", () => {
     await hooks["chat.message"]!({ sessionID: "ses_a" }, {})
     await hooks["experimental.chat.messages.transform"]!({}, chat("ses_a"))
     const state = await readState()
-    expect(state.sessions.ses_a.reminder.stats.interval.n).toBe(0)
+    expect(state.sessions.ses_a.schedules.ses_a.stats.interval.n).toBe(0)
+  })
+})
+
+
+describe("V1 file store — locked concurrent access", () => {
+  test("serializes concurrent read-modify-write updates from separate store instances without losing records", async () => {
+    const first = createV1FileStore({ file: stateFile })
+    const second = createV1FileStore({ file: stateFile })
+    const count = 24
+    const tasks: Array<Promise<void>> = []
+    for (let index = 0; index < count; index++) {
+      const store = index % 2 === 0 ? first : second
+      const sessionID = `ses_concurrent_${index}`
+      const record = createBudgetRecord(1_700_000_000_000 + index * 1000, 60_000 * (index + 1), index % 7)
+      tasks.push(store.set(sessionID, record))
+      // Interleave tombstones so a write cannot drop either the sessions or cancelled array.
+      tasks.push(store.setCancelled(`ses_cancel_${index}`, index % 2 === 0))
+    }
+    await Promise.all(tasks)
+
+    const raw = JSON.parse(await fs.readFile(stateFile, "utf8")) as {
+      sessions: Record<string, { allocatedMs: number }>
+      cancelled: string[]
+    }
+    expect(Object.keys(raw.sessions).length).toBe(count)
+    for (let index = 0; index < count; index++) {
+      expect(raw.sessions[`ses_concurrent_${index}`]?.allocatedMs).toBe(60_000 * (index + 1))
+    }
+    expect(new Set(raw.cancelled)).toEqual(
+      new Set(Array.from({ length: count / 2 }, (_, index) => `ses_cancel_${index * 2}`)),
+    )
+    expect(await second.get("ses_concurrent_23")).toBeDefined()
+    expect(await first.isCancelled("ses_cancel_10")).toBe(true)
+    expect(await second.isCancelled("ses_cancel_11")).toBe(false)
+
+    const files = await fs.readdir(dir)
+    expect(files.filter((name) => name.endsWith(".lock") || name.endsWith(".tmp"))).toEqual([])
+  })
+
+  test("tombstones survive reload, clear cleanly, and legacy state files without a cancelled array still load", async () => {
+    const legacy = createBudgetRecord(1_700_000_000_000, 120_000, 6)
+    await fs.writeFile(stateFile, JSON.stringify({ version: 1, sessions: { ses_root: legacy } }), "utf8")
+    const store = createV1FileStore({ file: stateFile })
+    expect(await store.get("ses_root")).toEqual(legacy)
+    expect(await store.isCancelled("ses_root")).toBe(false)
+
+    await store.setCancelled("ses_child", true)
+    const reloaded = createV1FileStore({ file: stateFile })
+    expect(await reloaded.isCancelled("ses_child")).toBe(true)
+    expect(await reloaded.get("ses_root")).toEqual(legacy)
+
+    await reloaded.setCancelled("ses_child", false)
+    expect(await store.isCancelled("ses_child")).toBe(false)
+    expect(await store.get("ses_root")).toEqual(legacy)
+  })
+})
+
+describe("V1 adapter — local cancellation", () => {
+  test("cancel on an inheriting session stops its notices without touching the parent", async () => {
+    const now = Date.now()
+    await writeState({
+      ses_parent: {
+        v: 3,
+        allocatedMs: 5 * 60_000,
+        startedAt: now - 60_000,
+        deadlineAt: now + 4 * 60_000,
+        updatedAt: now - 60_000,
+        reminderCount: 6,
+        schedules: {},
+      },
+    })
+    const hooks = createV1Server(inputWithParents({ ses_child: "ses_parent" }), { timezone: "UTC" })
+    await runTimebox(hooks, "ses_child", "cancel")
+
+    const child = chat("ses_child")
+    await hooks["experimental.chat.messages.transform"]!({}, child)
+    expect(child.messages.length).toBe(1)
+    expect(JSON.stringify(child)).not.toContain("[TIME BUDGET]")
+
+    const parent = chat("ses_parent")
+    await hooks["experimental.chat.messages.transform"]!({}, parent)
+    expect(parent.messages.length).toBe(2)
+    expect(noticeText(parent.messages)).toContain("Allocated: 5m")
+
+    const state = JSON.parse(await fs.readFile(stateFile, "utf8")) as {
+      sessions: Record<string, unknown>
+      cancelled: string[]
+    }
+    expect(state.sessions.ses_parent).toBeDefined()
+    expect(state.cancelled).toContain("ses_child")
   })
 })

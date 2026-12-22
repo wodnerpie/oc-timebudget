@@ -3,9 +3,10 @@
  *
  * V1 has no executable command registry and no plugin KV storage, so this adapter maps the
  * same core behavior onto V1's native hooks:
- *  - `experimental.chat.messages.transform` appends the ephemeral [TIME BUDGET] notice to the
- *    outgoing model messages before every request (and compaction), and runs the same
- *    predictive reminder planner as V2. Nothing is saved.
+ *  - `experimental.chat.messages.transform` runs before every model request (and compaction),
+ *    always folds timing observations into this session's durable schedule, and appends the
+ *    ephemeral [TIME BUDGET] notice ONLY when a scheduled reminder (or the optional final
+ *    expiration notice) is due. Nothing is saved to conversation history.
  *  - `command.execute.before` intercepts the configured `/timebox` command, applies it
  *    deterministically to the file store, and replaces the outgoing parts with the result for
  *    the model to relay (V1 commands always take one model turn; V2 does not).
@@ -18,15 +19,13 @@
  */
 import {
   hardStopMessage,
-  renderBudgetNotice,
   snapshotBudget,
   tierFor,
-  type BudgetRecord,
 } from "./budget.ts"
 import { executeTimeboxCommand } from "./commands.ts"
+import { advanceInference } from "./engine.ts"
 import { SessionObserver } from "./observe.ts"
 import { normalizeOptions } from "./options.ts"
-import { applyPendingObservations, planReminder, type ReminderDelivery } from "./scheduler.ts"
 import { createKeyedQueue, resolveBudget } from "./store.ts"
 import { createV1FileStore } from "./v1-store.ts"
 
@@ -233,6 +232,8 @@ export function createV1Server(input: V1PluginInput, rawOptions?: unknown): V1Ho
     },
 
     // Runs immediately before every V1 model call of the agent loop (and compaction).
+    // Observations are always folded into this session's schedule, but the notice is only
+    // appended when a scheduled reminder (or the optional final expiration notice) is due.
     "experimental.chat.messages.transform": async (_input, output) => {
       try {
         if (output === null || typeof output !== "object" || !Array.isArray(output.messages)) return
@@ -246,37 +247,22 @@ export function createV1Server(input: V1PluginInput, rawOptions?: unknown): V1Ho
         runtime.observer.onInference(now)
         const pending = runtime.observer.drain()
 
-        let record: BudgetRecord = resolution.record
-        let delivery: ReminderDelivery | undefined
-        if (record.reminder.count > 0) {
-          const planned = await enqueue(owner, async () => {
-            const fresh = await store.get(owner)
-            if (fresh === undefined || fresh.reminder.count <= 0) return undefined
-            const observed = applyPendingObservations(fresh.reminder, pending)
-            const plan = planReminder({
-              reminder: observed,
-              startedAt: fresh.startedAt,
-              allocatedMs: fresh.allocatedMs,
-              now,
-            })
-            const nextRecord: BudgetRecord = { ...fresh, reminder: plan.reminder }
-            await store.set(owner, nextRecord)
-            return { record: nextRecord, delivery: plan.delivery }
+        const advanced = await enqueue(owner, async () => {
+          const fresh = await store.get(owner)
+          if (fresh === undefined) return undefined
+          const result = advanceInference({
+            record: fresh,
+            sessionID,
+            now,
+            pending,
+            options,
+            inheritedFrom: resolution.inherited ? owner : undefined,
           })
-          if (planned === undefined) return
-          record = planned.record
-          delivery = planned.delivery
-        }
-
-        const snapshot = snapshotBudget(record, now)
-        const text = renderBudgetNotice({
-          snapshot,
-          thresholds: options.thresholds,
-          hardStop: options.hardStop,
-          timezone: options.timezone,
-          inheritedFrom: resolution.inherited ? owner : undefined,
-          reminder: delivery,
+          await store.set(owner, result.record)
+          return result
         })
+        if (advanced === undefined || advanced.notice === undefined) return
+
         messageCounter = (messageCounter + 1) % 1_000_000
         output.messages.push({
           info: {
@@ -285,7 +271,7 @@ export function createV1Server(input: V1PluginInput, rawOptions?: unknown): V1Ho
             role: "user",
             time: { created: Date.now() },
           },
-          parts: [{ type: "text", text, synthetic: true }],
+          parts: [{ type: "text", text: advanced.notice, synthetic: true }],
         })
       } catch (error) {
         warn("failed to inject the V1 time budget notice", error)

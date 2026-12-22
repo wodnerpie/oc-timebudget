@@ -137,10 +137,13 @@ describe("rolling statistics and prediction", () => {
     expect(pParallel.intervalMs).toBeLessThan(pSequential.intervalMs)
   })
 
-  test("zero reminders skips all statistics accumulation", () => {
+  test("observations are still collected when no scheduled reminders are configured", () => {
     const state = createReminderState(0)
     const next = applyPendingObservations(state, { ...emptyPendingObservations(), intervalMs: 5_000, modelDurationsMs: [1] })
-    expect(next).toBe(state)
+    expect(next).not.toBe(state)
+    expect(next.count).toBe(0)
+    expect(next.stats.interval.n).toBe(1)
+    expect(next.stats.inference.n).toBe(1)
   })
 
   test("falls back to components with wide uncertainty when no interval was observed yet", () => {
@@ -184,6 +187,14 @@ describe("rolling statistics and prediction", () => {
     expect(timingPhrase(20)).toBe("on time")
     expect(timingPhrase(-650)).toBe("650ms early")
     expect(timingPhrase(2_400)).toBe("2s late")
+  })
+
+  test("reminder state tracks the optional expiration notice flag and validates it", () => {
+    const state = createReminderState(6)
+    expect(state.expirationDelivered).toBe(false)
+    expect(isReminderState(state)).toBe(true)
+    expect(isReminderState({ ...state, expirationDelivered: "no" })).toBe(false)
+    expect(isReminderState({ ...state, expirationDelivered: true })).toBe(true)
   })
 })
 

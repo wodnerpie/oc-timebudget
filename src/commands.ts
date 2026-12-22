@@ -23,7 +23,6 @@ import {
   MIN_REMINDERS,
   milestoneRemainingList,
   milestoneRemainingMs,
-  type ReminderState,
 } from "./scheduler.ts"
 import { resolveBudget, type BudgetResolution, type BudgetStore } from "./store.ts"
 
@@ -131,8 +130,7 @@ function extractReminderFlag(raw: string): ParsedArgs {
 // ---- Reminder descriptions ------------------------------------------------------------------
 
 /** Human summary of reminder cadence at creation: "6 reminders every 5m", "reminders off", … */
-export function describeReminderPlan(allocatedMs: number, reminder: ReminderState): string {
-  const count = reminder.count
+export function describeReminderPlan(allocatedMs: number, count: number): string {
   if (count <= 0) return "reminders off"
   if (count === 1) return "1 reminder at start"
   const cadence = allocatedMs / count
@@ -149,18 +147,20 @@ function idealRemainingListText(allocatedMs: number, count: number): string {
   return `ideal interval ${formatDuration(allocatedMs / count)}`
 }
 
-/** Progress summary used in status/help/extend descriptions and model text. */
-export function describeReminderProgress(record: BudgetRecord): string {
-  const reminder = record.reminder
-  if (reminder.count <= 0) return "reminders off"
-  const delivered = reminder.delivered.length
-  const skipped = reminder.skipped.length
-  let text = `reminders ${delivered}/${reminder.count} delivered`
+/** Progress summary for one session's independent schedule, used in status/help/extend text. */
+export function describeReminderProgress(record: BudgetRecord, sessionID: string): string {
+  const count = record.reminderCount
+  if (count <= 0) return "reminders off"
+  const schedule = record.schedules[sessionID]
+  const delivered = schedule?.delivered.length ?? 0
+  const skipped = schedule?.skipped.length ?? 0
+  const next = schedule?.next ?? 0
+  let text = `reminders ${delivered}/${count} delivered`
   if (skipped > 0) text += `, ${skipped} skipped`
-  if (reminder.next >= reminder.count) {
+  if (next >= count) {
     text += ", schedule complete"
   } else {
-    const idealRemaining = milestoneRemainingMs(record.allocatedMs, reminder.count, reminder.next) ?? 0
+    const idealRemaining = milestoneRemainingMs(record.allocatedMs, count, next) ?? 0
     text += `, next ideal remaining ${formatDuration(idealRemaining)}`
   }
   return text
@@ -174,19 +174,24 @@ function remainingPhrase(snapshot: BudgetSnapshot): string {
 }
 
 /** One-line human status, shared by `/timebox status`, `/timebox` help and cancel notices. */
-export function describeStatus(resolution: BudgetResolution, now: number, options: Options): string {
+export function describeStatus(
+  resolution: BudgetResolution,
+  now: number,
+  options: Options,
+  sessionID: string = resolution.sourceSessionID,
+): string {
   const snapshot = snapshotBudget(resolution.record, now)
   const tier = tierFor(snapshot, options.thresholds)
   const deadline = formatZonedDateTime(resolution.record.deadlineAt, options.timezone)
   const inherited = resolution.inherited ? " · inherited from parent" : ""
-  const reminders = ` · ${describeReminderProgress(resolution.record)}`
+  const reminders = ` · ${describeReminderProgress(resolution.record, sessionID)}`
   if (tier === "exhausted") {
     return `EXHAUSTED — ${remainingPhrase(snapshot)} (${formatPercent(snapshot.consumedPercent)} used) · deadline ${deadline}${inherited}${reminders}`
   }
   return `${remainingPhrase(snapshot)} of ${formatDuration(snapshot.allocatedMs)} (${formatPercent(snapshot.consumedPercent)} used) · deadline ${deadline}${inherited}${reminders}`
 }
 
-function modelStatus(resolution: BudgetResolution, now: number, options: Options): string {
+function modelStatus(resolution: BudgetResolution, now: number, options: Options, sessionID: string): string {
   const snapshot = snapshotBudget(resolution.record, now)
   const tier = tierFor(snapshot, options.thresholds)
   const inherited = resolution.inherited
@@ -199,7 +204,7 @@ function modelStatus(resolution: BudgetResolution, now: number, options: Options
     `consumed ${formatPercent(snapshot.consumedPercent)}`,
     `deadline ${formatDeadline(resolution.record.deadlineAt, options.timezone)}`,
     `phase ${TIER_PHASE[tier]}`,
-    describeReminderProgress(resolution.record) + inherited + ".",
+    describeReminderProgress(resolution.record, sessionID) + inherited + ".",
   ].join(", ")
 }
 
@@ -265,10 +270,10 @@ async function help(runtime: CommandRuntime): Promise<CommandOutcome> {
   return {
     action: "help",
     description: resolution
-      ? `Timebox: ${describeStatus(resolution, runtime.now, runtime.options)} · usage: ${TIMEBOX_USAGE}`
+      ? `Timebox: ${describeStatus(resolution, runtime.now, runtime.options, runtime.sessionID)} · usage: ${TIMEBOX_USAGE}`
       : `Timebox usage: ${TIMEBOX_USAGE}`,
     modelText: resolution
-      ? `[TIMEBOX] Time budget help was shown. Usage: ${TIMEBOX_USAGE}. ${example}. Current status: ${describeStatus(resolution, runtime.now, runtime.options)}.`
+      ? `[TIMEBOX] Time budget help was shown. Usage: ${TIMEBOX_USAGE}. ${example}. Current status: ${describeStatus(resolution, runtime.now, runtime.options, runtime.sessionID)}.`
       : `[TIMEBOX] Time budget help was shown. Usage: ${TIMEBOX_USAGE}. ${example}. No time budget is active for this session.`,
   }
 }
@@ -284,8 +289,8 @@ async function status(runtime: CommandRuntime): Promise<CommandOutcome> {
   }
   return {
     action: "status",
-    description: `Timebox: ${describeStatus(resolution, runtime.now, runtime.options)}`,
-    modelText: modelStatus(resolution, runtime.now, runtime.options),
+    description: `Timebox: ${describeStatus(resolution, runtime.now, runtime.options, runtime.sessionID)}`,
+    modelText: modelStatus(resolution, runtime.now, runtime.options, runtime.sessionID),
     record: resolution.record,
   }
 }
@@ -301,14 +306,15 @@ async function set(durationText: string, runtime: CommandRuntime, reminderFlag: 
   }
   const reminderCount = reminderFlag ?? runtime.options.reminders
   const record = createBudgetRecord(runtime.now, parsed.ms, reminderCount)
+  await runtime.store.setCancelled(runtime.sessionID, false)
   await runtime.store.set(runtime.sessionID, record)
   const allocated = formatDuration(record.allocatedMs)
-  const plan = describeReminderPlan(record.allocatedMs, record.reminder)
-  const idealList = record.reminder.count > 0 ? ` (${idealRemainingListText(record.allocatedMs, record.reminder.count)})` : ""
+  const plan = describeReminderPlan(record.allocatedMs, record.reminderCount)
+  const idealList = record.reminderCount > 0 ? ` (${idealRemainingListText(record.allocatedMs, record.reminderCount)})` : ""
   return {
     action: "set",
     description: `Timebox set: ${allocated} · ${plan} (ends ${formatZonedDateTime(record.deadlineAt, runtime.options.timezone)})`,
-    modelText: `[TIMEBOX] Time budget set: allocated ${allocated}, deadline ${formatDeadline(record.deadlineAt, runtime.options.timezone)}. ${plan}${idealList}. The host injects updated remaining-time guidance before every model call.`,
+    modelText: `[TIMEBOX] Time budget set: allocated ${allocated}, deadline ${formatDeadline(record.deadlineAt, runtime.options.timezone)}. ${plan}${idealList}. The host injects updated remaining-time guidance when each scheduled reminder is due.`,
     record,
   }
 }
@@ -335,17 +341,18 @@ async function extend(durationText: string, runtime: CommandRuntime): Promise<Co
     )
   }
   const next = extendBudgetRecord(base, parsed.ms, runtime.now)
+  await runtime.store.setCancelled(runtime.sessionID, false)
   await runtime.store.set(runtime.sessionID, next)
 
   const snapshot = snapshotBudget(next, runtime.now)
   const delta = formatDuration(parsed.ms)
   const deadline = formatZonedDateTime(next.deadlineAt, runtime.options.timezone)
   const note = resolution.inherited ? " · now independent of the parent budget" : ""
-  const reminders = ` · ${describeReminderProgress(next)}`
+  const reminders = ` · ${describeReminderProgress(next, runtime.sessionID)}`
   return {
     action: "extend",
     description: `Timebox extended by ${delta}: ${remainingPhrase(snapshot)} of ${formatDuration(next.allocatedMs)} (${formatPercent(snapshot.consumedPercent)} used) · deadline ${deadline}${reminders}${note}`,
-    modelText: `[TIMEBOX] Time budget extended by ${delta}: allocated ${formatDuration(next.allocatedMs)}, remaining ${snapshot.overMs > 0 ? `0s (over budget by ${formatDuration(snapshot.overMs)})` : formatDuration(snapshot.remainingMs)}, consumed ${formatPercent(snapshot.consumedPercent)}, deadline ${formatDeadline(next.deadlineAt, runtime.options.timezone)}. ${describeReminderProgress(next)}.${resolution.inherited ? " This session now has its own copy of the inherited budget." : ""}`,
+    modelText: `[TIMEBOX] Time budget extended by ${delta}: allocated ${formatDuration(next.allocatedMs)}, remaining ${snapshot.overMs > 0 ? `0s (over budget by ${formatDuration(snapshot.overMs)})` : formatDuration(snapshot.remainingMs)}, consumed ${formatPercent(snapshot.consumedPercent)}, deadline ${formatDeadline(next.deadlineAt, runtime.options.timezone)}. ${describeReminderProgress(next, runtime.sessionID)}.${resolution.inherited ? " This session now has its own copy of the inherited budget." : ""}`,
     record: next,
   }
 }
@@ -353,7 +360,10 @@ async function extend(durationText: string, runtime: CommandRuntime): Promise<Co
 async function cancel(runtime: CommandRuntime): Promise<CommandOutcome> {
   const own = await runtime.store.get(runtime.sessionID)
   if (own !== undefined) {
+    // Remove the owned timer and remember a local cancellation marker so this session
+    // does not immediately fall back to an ancestor's inherited timer.
     await runtime.store.remove(runtime.sessionID)
+    await runtime.store.setCancelled(runtime.sessionID, true)
     const snapshot = snapshotBudget(own, runtime.now)
     const was =
       snapshot.overMs > 0
@@ -368,9 +378,19 @@ async function cancel(runtime: CommandRuntime): Promise<CommandOutcome> {
   }
   const resolution = await resolve(runtime)
   if (resolution?.inherited) {
-    throw new TimeboxCommandError(
-      `Timebox: this session inherits its time budget from parent session ${resolution.sourceSessionID}. Cancel or change it in the parent session.`,
-    )
+    // Cancel only in this session: a local tombstone stops inheritance without touching the parent.
+    await runtime.store.setCancelled(runtime.sessionID, true)
+    const snapshot = snapshotBudget(resolution.record, runtime.now)
+    const was =
+      snapshot.overMs > 0
+        ? `it was over budget by ${formatDuration(snapshot.overMs)} (${formatPercent(snapshot.consumedPercent)} used)`
+        : `it had ${formatDuration(snapshot.remainingMs)} left`
+    return {
+      action: "cancel",
+      description: `Timebox cancelled for this session (inherited from parent session ${resolution.sourceSessionID}; ${was}).`,
+      modelText: `[TIMEBOX] Time budget cancelled for this session only; the timer inherited from parent session ${resolution.sourceSessionID} no longer applies here. The parent session is unaffected.`,
+      record: resolution.record,
+    }
   }
   return {
     action: "cancel",

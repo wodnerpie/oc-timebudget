@@ -34,6 +34,8 @@ export interface ParsedNotice {
   readonly phase: string
   readonly guidance: string
   readonly hardStop: boolean
+  /** True when the notice carries the separate optional final expiration line. */
+  readonly expiration: boolean
   readonly inheritedFrom?: string
   readonly elapsedMs: number
   readonly remainingMs: number
@@ -141,6 +143,7 @@ export function parseNotice(text: string): ParsedNotice {
     phase,
     guidance,
     hardStop: /^Hard stop: ACTIVE/m.test(text),
+    expiration: /^Expiration: /m.test(text),
     inheritedFrom,
     elapsedMs: displayToMs(elapsed),
     remainingMs: displayToMs(remaining.split("(")[0] ?? "0s"),

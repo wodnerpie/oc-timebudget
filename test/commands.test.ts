@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { createBudgetRecord, extendBudgetRecord, type BudgetRecord } from "../src/budget.ts"
+import { createReminderState } from "../src/scheduler.ts"
 import {
   TIMEBOX_USAGE,
   TimeboxCommandError,
@@ -17,6 +18,7 @@ const HOUR = 3_600_000
 
 class MemoryStore implements BudgetStore {
   readonly records = new Map<string, BudgetRecord>()
+  readonly cancellations = new Set<string>()
   async get(sessionID: string) {
     return this.records.get(sessionID)
   }
@@ -25,6 +27,13 @@ class MemoryStore implements BudgetStore {
   }
   async remove(sessionID: string) {
     this.records.delete(sessionID)
+  }
+  async isCancelled(sessionID: string) {
+    return this.cancellations.has(sessionID)
+  }
+  async setCancelled(sessionID: string, cancelled: boolean) {
+    if (cancelled) this.cancellations.add(sessionID)
+    else this.cancellations.delete(sessionID)
   }
 }
 
@@ -272,9 +281,39 @@ describe("subagent inheritance and commands", () => {
     expect(store.records.get("ses_root")).toEqual(parentRecord)
   })
 
-  test("cancel refuses to cancel an inherited timer", async () => {
-    const { run } = harness({ sessionID: "ses_child", parents, records: { ses_root: parentRecord } })
-    await expect(run("cancel")).rejects.toThrow("inherits its time budget from parent session ses_root")
+  test("cancel on an inheriting session cancels locally without touching the parent", async () => {
+    const { run, store } = harness({ sessionID: "ses_child", parents, records: { ses_root: parentRecord } })
+    const outcome = await run("cancel", T0 + MINUTE)
+    expect(outcome.action).toBe("cancel")
+    expect(outcome.description).toContain("Timebox cancelled for this session")
+    expect(outcome.description).toContain("inherited from parent session ses_root")
+    expect(outcome.modelText).toContain("parent session ses_root no longer applies here")
+    expect(await store.isCancelled("ses_child")).toBe(true)
+    // The parent's timer is untouched and the child no longer resolves it.
+    expect(store.records.get("ses_root")).toEqual(parentRecord)
+    expect((await run("status", T0 + MINUTE)).description).toBe("Timebox: no active time budget for this session.")
+    await expect(run("extend 5m", T0 + MINUTE)).rejects.toThrow("no active time budget to extend")
+    // Cancelling again is an idempotent notice.
+    expect((await run("cancel", T0 + MINUTE)).description).toContain("nothing to cancel")
+  })
+
+  test("cancelling an owned timer creates a local marker and setting a new budget clears it", async () => {
+    const { run, store } = harness({ sessionID: "ses_child", parents, records: { ses_root: parentRecord } })
+    const now = T0 + MINUTE
+    expect((await run("10m", now)).action).toBe("set")
+    expect(await store.isCancelled("ses_child")).toBe(false)
+    expect(store.records.has("ses_child")).toBe(true)
+    await run("cancel", now + MINUTE)
+    expect(store.records.has("ses_child")).toBe(false)
+    // Must not fall back to the parent's inherited timer.
+    expect(await store.isCancelled("ses_child")).toBe(true)
+    expect((await run("status", now + MINUTE)).description).toBe("Timebox: no active time budget for this session.")
+    expect(store.records.get("ses_root")).toEqual(parentRecord)
+    // A new explicit budget clears the local cancellation.
+    await run("20m", now + 2 * MINUTE)
+    expect(await store.isCancelled("ses_child")).toBe(false)
+    expect(store.records.get("ses_child")?.allocatedMs).toBe(20 * MINUTE)
+    expect((await run("status", now + 2 * MINUTE)).description).toContain("of 20m")
   })
 
   test("setting a budget on a child creates its own independent timer", async () => {
@@ -316,20 +355,20 @@ describe("executeTimeboxCommand — scheduled reminders", () => {
       const { run, store } = harness()
       const outcome = await run("30m --reminders 4")
       expect(outcome.description).toBe("Timebox set: 30m · 4 reminders every 7m 30s (ends 2026-12-22 15:00:00 UTC+00:00)")
-      expect(store.records.get("ses_root")?.reminder.count).toBe(4)
+      expect(store.records.get("ses_root")?.reminderCount).toBe(4)
       expect(outcome.modelText).toContain("4 reminders every 7m 30s")
       expect(outcome.modelText).toContain("ideal remaining 30m, 22m 30s, 15m, 7m 30s")
     }
     {
       const { run, store } = harness()
       await run("--reminders=2 1h")
-      expect(store.records.get("ses_root")?.reminder.count).toBe(2)
+      expect(store.records.get("ses_root")?.reminderCount).toBe(2)
     }
     for (const text of ["1h --reminders off", "1h --no-reminders", "set 1h --reminders 0"]) {
       const { run, store } = harness()
       const outcome = await run(text)
       expect(outcome.description).toContain("reminders off")
-      expect(store.records.get("ses_root")?.reminder.count).toBe(0)
+      expect(store.records.get("ses_root")?.reminderCount).toBe(0)
     }
   })
 
@@ -337,18 +376,18 @@ describe("executeTimeboxCommand — scheduled reminders", () => {
     const { run, store } = harness({ options: { reminders: 3, timezone: "UTC" } })
     const outcome = await run("1h")
     expect(outcome.description).toContain("3 reminders every 20m")
-    expect(store.records.get("ses_root")?.reminder.count).toBe(3)
+    expect(store.records.get("ses_root")?.reminderCount).toBe(3)
     await run("1h --reminders 8", T0 + MINUTE)
-    expect(store.records.get("ses_root")?.reminder.count).toBe(8)
+    expect(store.records.get("ses_root")?.reminderCount).toBe(8)
   })
 
   test("options.reminders 0 disables scheduled reminders unless the command enables them", async () => {
     const { run, store } = harness({ options: { reminders: 0, timezone: "UTC" } })
     const text = await run("45m")
     expect(text.description).toContain("reminders off")
-    expect(store.records.get("ses_root")?.reminder.count).toBe(0)
+    expect(store.records.get("ses_root")?.reminderCount).toBe(0)
     expect((await run("45m --reminders 3", T0 + MINUTE)).description).toContain("3 reminders every 15m")
-    expect(store.records.get("ses_root")?.reminder.count).toBe(3)
+    expect(store.records.get("ses_root")?.reminderCount).toBe(3)
   })
 
   test("rejects invalid reminder flag values and misplaced flags without changing state", async () => {
@@ -361,14 +400,17 @@ describe("executeTimeboxCommand — scheduled reminders", () => {
     await expect(run("extend 5m --reminders 3")).rejects.toThrow("can only be used when setting a budget")
     await expect(run("status --reminders 3")).rejects.toThrow("can only be used when setting a budget")
     await expect(run("cancel --reminders 0")).rejects.toThrow("can only be used when setting a budget")
-    expect(store.records.get("ses_root")?.reminder.count).toBe(6)
+    expect(store.records.get("ses_root")?.reminderCount).toBe(6)
   })
 
-  test("status describes reminder progress, skips and completion", async () => {
+  test("status describes this session's reminder progress, skips and completion", async () => {
     const base = createBudgetRecord(T0, 2 * HOUR, 4)
     const progressRecord: BudgetRecord = {
       ...base,
-      reminder: { ...base.reminder, next: 3, delivered: [0, 2], skipped: [1] },
+      schedules: {
+        ses_root: { ...createReminderState(4), next: 3, delivered: [0, 2], skipped: [1] },
+        ses_other: { ...createReminderState(4), next: 1, delivered: [0] },
+      },
     }
     const { run } = harness({ records: { ses_root: progressRecord } })
     const status = await run("status", T0 + 10 * MINUTE)
@@ -376,7 +418,7 @@ describe("executeTimeboxCommand — scheduled reminders", () => {
 
     const completeRecord: BudgetRecord = {
       ...base,
-      reminder: { ...base.reminder, next: 4, delivered: [0, 2, 3], skipped: [1] },
+      schedules: { ses_root: { ...createReminderState(4), next: 4, delivered: [0, 2, 3], skipped: [1] } },
     }
     const complete = await harness({ records: { ses_root: completeRecord } }).run("status", T0 + 10 * MINUTE)
     expect(complete.description).toContain("reminders 3/4 delivered, 1 skipped, schedule complete")

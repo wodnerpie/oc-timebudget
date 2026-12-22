@@ -8,6 +8,7 @@
  *       "package": "oc-timebudget",
  *       "options": {
  *         "reminders": 6,
+ *         "expirationNotice": false,
  *         "thresholds": { "prioritize": 50, "verify": 80, "finalize": 95 },
  *         "hardStop": false,
  *         "timezone": "local",
@@ -35,6 +36,8 @@ export interface Thresholds {
 export interface Options {
   /** Default number of scheduled reminders per budget (including the initial one), 0 disables them. */
   readonly reminders: number
+  /** Deliver one separate final expiration notice (outside the reminder count) once the budget is exhausted. */
+  readonly expirationNotice: boolean
   readonly thresholds: Thresholds
   /** When true, tool calls are rejected once the budget reaches 100% (default: false, guidance only). */
   readonly hardStop: boolean
@@ -48,6 +51,7 @@ export const DEFAULT_THRESHOLDS: Thresholds = { prioritize: 50, verify: 80, fina
 
 export const DEFAULT_OPTIONS: Options = {
   reminders: DEFAULT_REMINDERS,
+  expirationNotice: false,
   thresholds: DEFAULT_THRESHOLDS,
   hardStop: false,
   timezone: "local",
@@ -134,6 +138,12 @@ export function normalizeOptions(raw: unknown, warn: Warner = console.warn): Opt
     }
   }
 
+  let expirationNotice = DEFAULT_OPTIONS.expirationNotice
+  if (raw.expirationNotice !== undefined) {
+    if (typeof raw.expirationNotice === "boolean") expirationNotice = raw.expirationNotice
+    else warn(`options.expirationNotice must be a boolean; using ${DEFAULT_OPTIONS.expirationNotice}`)
+  }
+
   let hardStop = DEFAULT_OPTIONS.hardStop
   if (raw.hardStop !== undefined) {
     if (typeof raw.hardStop === "boolean") hardStop = raw.hardStop
@@ -147,5 +157,5 @@ export function normalizeOptions(raw: unknown, warn: Warner = console.warn): Opt
   }
 
   const timezone = normalizeTimezone(raw.timezone, warn)
-  return { reminders, thresholds, hardStop, timezone, inheritToSubagents }
+  return { reminders, expirationNotice, thresholds, hardStop, timezone, inheritToSubagents }
 }

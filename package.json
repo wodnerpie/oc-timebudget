@@ -1,8 +1,8 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "oc-timebudget",
-  "version": "0.2.0",
-  "description": "OpenCode plugin: time budgets with per-inference adaptive guidance, predictive reminder scheduling, prompt-cache-friendly late injection and zero extra LLM calls.",
+  "version": "0.3.0",
+  "description": "OpenCode plugin: time budgets with predictive, due-only reminder notices, per-session schedules for subagents, prompt-cache-friendly injection and zero extra LLM calls.",
   "type": "module",
   "license": "MIT",
   "author": "wodnerpie",

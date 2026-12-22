@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { MAX_INTERVAL_OBSERVATION_MS, SessionObserver } from "../src/observe.ts"
+import { SessionObserver } from "../src/observe.ts"
 
 describe("SessionObserver — inference intervals", () => {
   test("measures start-to-start intervals and queues them for the next drain", () => {
@@ -22,13 +22,15 @@ describe("SessionObserver — inference intervals", () => {
     expect(observer.drain().intervalMs).toBeUndefined()
   })
 
-  test("ignores clock regressions and idle-sized gaps", () => {
+  test("records legitimate long-running intervals far beyond 15 minutes; only clock regressions are ignored", () => {
     const observer = new SessionObserver()
     observer.onInference(10_000)
-    expect(observer.onInference(9_000)).toBeUndefined()
-    const afterIdle = 9_000 + MAX_INTERVAL_OBSERVATION_MS + 1
-    expect(observer.onInference(afterIdle)).toBeUndefined()
-    expect(observer.onInference(afterIdle + 2_000)).toBe(2_000)
+    const fortyFiveMinutes = 45 * 60_000
+    expect(observer.onInference(10_000 + fortyFiveMinutes)).toBe(fortyFiveMinutes)
+    expect(observer.drain().intervalMs).toBe(fortyFiveMinutes)
+    // A backwards clock movement is still ignored.
+    expect(observer.onInference(5_000)).toBeUndefined()
+    expect(observer.onInference(5_000 + 2_000)).toBe(2_000)
   })
 })
 

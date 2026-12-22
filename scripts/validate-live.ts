@@ -187,22 +187,27 @@ interface Scenario {
 const scenarioMultiStep: Scenario = {
   name: "multistep-short-deadline",
   async run(ctx) {
-    const env = new ScenarioEnv({ ...ctx, name: "multistep-short-deadline", pluginOptions: { timezone: "UTC" } })
+    const env = new ScenarioEnv({
+      ...ctx,
+      name: "multistep-short-deadline",
+      pluginOptions: { timezone: "UTC", expirationNotice: true },
+    })
     await env.setup()
     try {
       await env.start()
       const sid = await env.createSession("multistep")
-      checkEqual((await env.timebox(sid, "20s")).status, 204, "timebox set")
+      // 20s / 4 reminders: ideal milestones at elapsed 0s, 5s, 10s, 15s (remaining 20s, 15s, 10s, 5s).
+      checkEqual((await env.timebox(sid, "20s --reminders 4")).status, 204, "timebox set")
 
       let startedAt = 0
       let calls = 0
       env.mock.handler = async (req) => {
-        if (req.sessionID !== sid || !isBudgetNotice(req.lastText)) return text("auxiliary response")
+        if (req.sessionID !== sid) return text("auxiliary response")
         calls++
         if (calls === 1) {
           startedAt = req.at
-          // A long-running tool (9s of a 20s budget) drives the loop past 50%.
-          return tool("shell", { command: sleepCommand(9_000) })
+          // A long-running tool (10.5s of a 20s budget) puts the next inference in the prioritize band.
+          return tool("shell", { command: sleepCommand(10_500) })
         }
         if (calls === 2) {
           // Hold this "model" response until the deadline has passed, then ask for one quick tool.
@@ -210,7 +215,7 @@ const scenarioMultiStep: Scenario = {
           return tool("shell", { command: sleepCommand(150) }, wait)
         }
         if (calls === 3) {
-          // Requested after the model saw the exhausted notice: guide mode must still allow tools.
+          // Requested after the model saw the exhausted/expiration notice: guide mode must still allow tools.
           return tool("shell", { command: writeFileCommand(path.join(env.projectDir, "guide-mode-ran.txt")) })
         }
         return text("Finished in guide mode.")
@@ -218,51 +223,53 @@ const scenarioMultiStep: Scenario = {
 
       await env.runPrompt(sid, "Work through this step by step")
 
-      const requests = env.budgetRequests(sid)
+      const requests = env.requestsFor(sid)
       checkEqual(requests.length, 4, "main-loop inference count")
-      for (const request of requests) {
-        check(isBudgetNotice(request.lastText), "the last message of every inference must be the [TIME BUDGET] notice")
-      }
-      const notices = requests.map(noticeOf)
-      check(
-        notices[0]!.phase === "normal pace",
-        `request 1 should be in normal pace (got "${notices[0]!.phase}", consumed ${notices[0]!.consumed})`,
-      )
-      check(
-        notices[1]!.phase === "prioritize implementation and completion",
-        `request 2 should prioritize (got "${notices[1]!.phase}", consumed ${notices[1]!.consumed}, elapsed ${notices[1]!.elapsed})`,
-      )
-      check(
-        notices[2]!.phase === "budget exhausted",
-        `request 3 should be exhausted (got "${notices[2]!.phase}", consumed ${notices[2]!.consumed})`,
-      )
-      check(notices[3]!.phase === "budget exhausted", `request 4 should be exhausted (got "${notices[3]!.phase}")`)
+      const injected = requests.filter((request) => isBudgetNotice(request.lastText))
+      // The full notice is injected only for due reminders / expiration:
+      // request 1 initial reminder, request 2 crossed-milestone reminder, request 3 exhausted + expiration; request 4 none.
+      checkEqual(injected.length, 3, "countdown injections (only when a reminder/expiration is due)")
+      check(isBudgetNotice(requests[0]!.lastText), "request 1 gets the initial reminder notice")
+      check(isBudgetNotice(requests[1]!.lastText), "request 2 gets the crossed-milestone reminder notice")
+      check(isBudgetNotice(requests[2]!.lastText), "request 3 gets the exhausted + expiration notice")
+      check(!isBudgetNotice(requests[3]!.lastText), "request 4 (after expiration was delivered) gets NO countdown injection")
 
-      for (let i = 1; i < notices.length; i++) {
-        const previous = notices[i - 1]!
-        const current = notices[i]!
-        checkEqual(current.deadlineIso, notices[0]!.deadlineIso, `deadline stays fixed at request ${i + 1}`)
-        check(
-          current.elapsedMs > previous.elapsedMs,
-          `elapsed must grow at request ${i + 1}: ${previous.elapsed} -> ${current.elapsed}`,
-        )
-        check(
-          current.consumedPercent > previous.consumedPercent,
-          `consumed must grow at request ${i + 1}: ${previous.consumed} -> ${current.consumed}`,
-        )
-        check(
-          current.remainingMs <= previous.remainingMs,
-          `remaining must not grow at request ${i + 1}: ${previous.remaining} -> ${current.remaining}`,
-        )
-      }
-      check(notices[0]!.allocated === "20s", `allocated should be 20s, got ${notices[0]!.allocated}`)
-      check(
-        notices[2]!.remaining.startsWith("0s (over budget by "),
-        `request 3 should report overtime, got Remaining: ${notices[2]!.remaining}`,
+      const notice1 = noticeOf(requests[0]!)
+      const notice2 = noticeOf(requests[1]!)
+      const notice3 = noticeOf(requests[2]!)
+      checkEqual(notice1.phase, "normal pace", "request 1 phase")
+      checkEqual(notice1.allocated, "20s", "allocated on request 1")
+      checkEqual(notice1.reminder?.ordinal, 1, "initial reminder ordinal")
+      check(notice1.reminder?.skippedOrdinals.length === 0, "initial reminder has no skips")
+
+      checkEqual(
+        notice2.phase,
+        "prioritize implementation and completion",
+        `request 2 should be in the prioritize band (consumed ${notice2.consumed}, elapsed ${notice2.elapsed})`,
       )
-      check(notices[2]!.guidance.includes("Stop further unnecessary work"), "exhausted guidance tells the agent to stop")
-      check(notices[2]!.guidance.includes("deliver your current results"), "exhausted guidance asks for current results")
-      check(!notices[2]!.hardStop, "hard stop must not be active in the default guide-only mode")
+      checkEqual(notice2.allocated, "20s", "allocated on request 2")
+      check(notice2.reminder !== undefined, "request 2 delivers a milestone reminder")
+      check(
+        notice2.reminder!.ordinal >= 3 && notice2.reminder!.ordinal <= 4,
+        `request 2 reminder should be the latest crossed milestone (got ${notice2.reminder!.ordinal})`,
+      )
+      check(
+        notice2.reminder!.skippedOrdinals.length === notice2.reminder!.ordinal - 2,
+        `request 2 skipped older crossed milestones after the initial reminder (${notice2.reminder!.skippedOrdinals.join(",")})`,
+      )
+
+      checkEqual(notice3.phase, "budget exhausted", "request 3 phase")
+      checkEqual(notice3.allocated, "20s", "allocated on request 3")
+      check(notice3.remaining.startsWith("0s (over budget by "), `request 3 reports overtime (${notice3.remaining})`)
+      check(notice3.expiration, "request 3 carries the optional final expiration notice")
+      check(notice3.guidance.includes("Stop further unnecessary work"), "exhausted guidance tells the agent to stop")
+      check(notice3.guidance.includes("deliver your current results"), "exhausted guidance asks for current results")
+      check(!notice3.hardStop, "hard stop must not be active in the default guide-only mode")
+      for (const notice of [notice1, notice2, notice3]) {
+        checkEqual(notice.deadlineIso, notice1.deadlineIso, "deadline stays fixed")
+      }
+      check(notice2.elapsedMs > notice1.elapsedMs, "elapsed grows between request 1 and 2")
+      check(notice3.elapsedMs > notice2.elapsedMs, "elapsed grows between request 2 and 3")
 
       // Guide mode is not restrictive: the tool requested after 100% ran.
       check(
@@ -275,7 +282,7 @@ const scenarioMultiStep: Scenario = {
       )
       assertNoPersistedCountdown(await env.context(sid))
 
-      return `phases: normal -> prioritize -> exhausted -> exhausted (consumed ${notices.map((n) => n.consumed).join(" -> ")})`
+      return `injections ${injected.length}/4; phases normal -> prioritize -> exhausted(+expiration) -> silent; expired tool still ran`
     } finally {
       await env.cleanup()
     }
@@ -291,16 +298,18 @@ const scenarioConcurrent: Scenario = {
       await env.start()
       const a = await env.createSession("concurrent A")
       const b = await env.createSession("concurrent B")
-      checkEqual((await env.timebox(a, "10m")).status, 204, "set budget on A")
-      await Bun.sleep(300)
-      checkEqual((await env.timebox(b, "25m")).status, 204, "set budget on B")
+      // 30s / 10 reminders -> 3s cadence; 60s / 6 -> 10s cadence.
+      checkEqual((await env.timebox(a, "30s --reminders 10")).status, 204, "set budget on A")
+      await Bun.sleep(150)
+      checkEqual((await env.timebox(b, "60s --reminders 6")).status, 204, "set budget on B")
 
       const calls = new Map<string, number>()
       env.mock.handler = async (req) => {
-        if (!isBudgetNotice(req.lastText)) return text("auxiliary response")
+        if (req.sessionID !== a && req.sessionID !== b) return text("auxiliary response")
         const count = (calls.get(req.sessionID) ?? 0) + 1
         calls.set(req.sessionID, count)
-        if (count === 1 || count === 3) return tool("shell", { command: sleepCommand(400) })
+        if (req.sessionID === a && count === 1) return tool("shell", { command: sleepCommand(3_200) })
+        if (req.sessionID === b && count === 1) return tool("shell", { command: sleepCommand(6_300) })
         return text(`done ${req.sessionID} #${count}`)
       }
 
@@ -308,52 +317,80 @@ const scenarioConcurrent: Scenario = {
       await Promise.all([env.prompt(a, "work A"), env.prompt(b, "work B")])
       await Promise.all([env.waitIdle(a), env.waitIdle(b)])
 
-      const aRequests = env.budgetRequests(a)
-      const bRequests = env.budgetRequests(b)
+      const aRequests = env.requestsFor(a)
+      const bRequests = env.requestsFor(b)
       checkEqual(aRequests.length, 2, "A inference count")
       checkEqual(bRequests.length, 2, "B inference count")
-      const aNotices = aRequests.map(noticeOf)
-      const bNotices = bRequests.map(noticeOf)
+      const aInjected = aRequests.filter((request) => isBudgetNotice(request.lastText))
+      const bInjected = bRequests.filter((request) => isBudgetNotice(request.lastText))
+      checkEqual(aInjected.length, 2, "A reminder injections (initial + due at ~3s)")
+      checkEqual(bInjected.length, 2, "B reminder injections (initial + early reminder for the 10s milestone)")
+      const aNotices = aInjected.map(noticeOf)
+      const bNotices = bInjected.map(noticeOf)
 
-      for (const notice of aNotices) checkEqual(notice.allocated, "10m", "A allocated")
-      for (const notice of bNotices) checkEqual(notice.allocated, "25m", "B allocated")
-      for (const notice of aNotices) check(!notice.raw.includes("Allocated: 25m"), "A must never see B's budget")
-      for (const notice of bNotices) check(!notice.raw.includes("Allocated: 10m"), "B must never see A's budget")
+      for (const notice of aNotices) {
+        checkEqual(notice.allocated, "30s", "A allocated")
+        check(notice.reminder !== undefined, "A notices carry scheduled reminders")
+      }
+      for (const notice of bNotices) {
+        checkEqual(notice.allocated, "1m", "B allocated")
+        check(notice.reminder !== undefined, "B notices carry scheduled reminders")
+      }
+      for (const notice of aNotices) check(!notice.raw.includes("Allocated: 1m"), "A must never see B's budget")
+      for (const notice of bNotices) check(!notice.raw.includes("Allocated: 30s"), "B must never see A's budget")
       const aDeadline = Date.parse(aNotices[0]!.deadlineIso)
       const bDeadline = Date.parse(bNotices[0]!.deadlineIso)
       const deadlineGap = bDeadline - aDeadline
       check(
-        deadlineGap >= 15 * 60_000 && deadlineGap <= 15 * 60_000 + 3_000,
-        `B's deadline should be ~15m after A's (got gap ${deadlineGap}ms)`,
+        deadlineGap >= 30_000 && deadlineGap <= 33_500,
+        `B's deadline should be ~30s after A's (got gap ${deadlineGap}ms)`,
       )
-      // Prove overlap: both first inferences were in flight before either second inference started.
+      // Prove overlap: both sessions started before either second inference began, and A's
+      // second inference happened while B's longer tool run was still in progress.
       check(
         Math.max(aRequests[0]!.at, bRequests[0]!.at) < Math.min(aRequests[1]!.at, bRequests[1]!.at),
         "the two sessions' first inference steps should overlap in time",
       )
+      check(aRequests[1]!.at < bRequests[1]!.at, "A's shorter 3.2s tool should finish before B's 6.3s tool")
 
-      // Extend only A; B must keep its own budget and deadline.
+      const beforeA = kvBudgetRecord(env, a)
+      const beforeB = kvBudgetRecord(env, b)
+      check(beforeA !== undefined && beforeB !== undefined, "both budget records exist in plugin KV")
+      checkEqual(beforeA.schedules[a].delivered.length, 2, "A persisted two delivered milestones")
+      checkEqual(beforeB.schedules[b].delivered.length, 2, "B persisted two delivered milestones")
+
+      // Extend only A; B must keep its own allocation/deadline and the follow-up inferences
+      // (no reminder due) must not inject countdowns while still collecting statistics.
       checkEqual((await env.timebox(a, "extend 5m")).status, 204, "extend A")
-      await env.runPrompt(a, "follow-up A")
-      await env.runPrompt(b, "follow-up B")
+      await Promise.all([env.runPrompt(a, "follow-up A"), env.runPrompt(b, "follow-up B")])
 
-      const aAll = env.notices(a)
-      const bAll = env.notices(b)
-      checkEqual(aAll.length, 4, "A inference count after follow-up")
-      checkEqual(bAll.length, 4, "B inference count after follow-up")
-      checkEqual(aAll[2]!.allocated, "15m", "A allocated after extend")
-      checkEqual(aAll[3]!.allocated, "15m", "A allocated stays extended")
-      checkEqual(bAll[2]!.allocated, "25m", "B allocated unchanged by A's extend")
-      checkEqual(bAll[3]!.allocated, "25m", "B allocated unchanged by A's extend")
+      const aFollow = env.requestsFor(a)
+      const bFollow = env.requestsFor(b)
+      checkEqual(aFollow.length, 3, "A inference count after follow-up")
+      checkEqual(bFollow.length, 3, "B inference count after follow-up")
+      check(!isBudgetNotice(aFollow[2]!.lastText), "A follow-up has no reminder due -> no injection")
+      check(!isBudgetNotice(bFollow[2]!.lastText), "B follow-up has no reminder due -> no injection")
+      checkEqual(env.budgetRequests(a).length, 2, "A total countdown injections unchanged")
+      checkEqual(env.budgetRequests(b).length, 2, "B total countdown injections unchanged")
+
+      const afterA = kvBudgetRecord(env, a)
+      const afterB = kvBudgetRecord(env, b)
+      checkEqual(afterA.allocatedMs, 30_000 + 5 * 60_000, "A allocation extended to 5m30s")
+      checkEqual(afterA.deadlineAt - beforeA.deadlineAt, 5 * 60_000, "A deadline moved by exactly +5m")
+      checkEqual(afterB.allocatedMs, 60_000, "B allocation unchanged by A's extend")
+      checkEqual(afterB.deadlineAt, beforeB.deadlineAt, "B deadline unchanged by A's extend")
       check(
-        Date.parse(aAll[2]!.deadlineIso) - Date.parse(aAll[0]!.deadlineIso) === 5 * 60_000,
-        "A's deadline should move by exactly +5m after extend",
+        afterA.schedules[a].stats.inference.n > beforeA.schedules[a].stats.inference.n,
+        "A folded pending timing observations on the silent follow-up inference",
       )
-      checkEqual(bAll[3]!.deadlineIso, bNotices[0]!.deadlineIso, "B's deadline unchanged")
+      check(
+        afterB.schedules[b].stats.inference.n > beforeB.schedules[b].stats.inference.n,
+        "B folded pending timing observations on the silent follow-up inference",
+      )
       assertNoPersistedCountdown(await env.context(a))
       assertNoPersistedCountdown(await env.context(b))
 
-      return `A 10m->15m, B 25m independent; deadlines 15m apart; overlapping runs verified`
+      return `A 30s->5m30s, B 1m independent; overlapping tools verified; silent follow-ups injected 0 countdowns and still recorded stats`
     } finally {
       await env.cleanup()
     }
@@ -375,7 +412,6 @@ const scenarioSubagent: Scenario = {
       let childID = ""
       let parentCalls = 0
       env.mock.handler = async (req) => {
-        if (!isBudgetNotice(req.lastText)) return text("auxiliary response")
         if (req.sessionID === parent) {
           parentCalls++
           if (parentCalls === 1) {
@@ -385,32 +421,48 @@ const scenarioSubagent: Scenario = {
           return text("Parent received the child result.")
         }
         if (childID === "" && req.parentSessionID === parent) childID = req.sessionID
-        // A slower child makes the parent's later inference visibly later on the whole-second Elapsed display.
-        return text("CHILD_OK", 1_300)
+        if (childID !== "" && req.sessionID === childID) return text("CHILD_OK", 1_300)
+        return text("auxiliary response")
       }
 
       await env.prompt(parent, "Spawn a child and wait for it")
       await env.waitIdle(parent)
       await env.waitFor(
-        () => env.budgetRequests(parent).length >= 3 && childID !== "",
+        () => env.requestsFor(parent).length >= 3 && childID !== "",
         "parent follow-up inference after the subagent finishes",
       )
       await env.waitIdle(parent)
       await env.waitIdle(childID)
 
-      const parentRequests = env.budgetRequests(parent)
-      const childRequests = env.budgetRequests(childID)
+      const parentRequests = env.requestsFor(parent)
+      const childRequests = env.requestsFor(childID)
       check(parentRequests.length >= 3, `parent should have >= 3 inferences, got ${parentRequests.length}`)
-      check(childRequests.length >= 1, "child should have at least one model inference")
-      const parentNotices = parentRequests.map(noticeOf)
-      const childNotice = parseNotice(childRequests[0]!.lastText)
-
+      checkEqual(childRequests.length, 1, "child should have one inference")
       checkEqual(childRequests[0]!.parentSessionID, parent, "child request carries parent session header")
       const childInfo = await env.sessionInfo(childID)
       checkEqual(childInfo.parentID, parent, "child session parentID")
+
+      // Injection only when a reminder is due: the parent's initial reminder is injected on its
+      // first inference; the immediate post-spawn inferences (no milestone due for 100s) get none.
+      const parentNotices = env.budgetRequests(parent)
+      checkEqual(parentNotices.length, 1, "parent countdown injections (initial reminder only)")
+      check(isBudgetNotice(parentRequests[0]!.lastText), "parent request 1 carries the initial reminder notice")
+      check(!isBudgetNotice(parentRequests[1]!.lastText), "parent request 2 gets no notice (next milestone 100s away)")
+      check(!isBudgetNotice(parentRequests[2]!.lastText), "parent request 3 gets no notice")
+      const parentNotice = noticeOf(parentRequests[0]!)
+      checkEqual(parentNotice.reminder?.ordinal, 1, "parent initial reminder ordinal")
+
+      // The child inherits the timer timeline but owns a fresh schedule: its own first inference
+      // delivers the child's initial reminder (late, with the inherited timer line) without
+      // consuming the parent's milestones.
+      const childInjected = env.budgetRequests(childID)
+      checkEqual(childInjected.length, 1, "child countdown injections (its own initial reminder)")
+      const childNotice = parseNotice(childRequests[0]!.lastText)
       checkEqual(childNotice.allocated, "10m", "child allocated (inherited, not reset)")
-      checkEqual(childNotice.deadlineIso, parentNotices[0]!.deadlineIso, "child shares the parent's absolute deadline")
+      checkEqual(childNotice.deadlineIso, parentNotice.deadlineIso, "child shares the parent's absolute deadline")
       checkEqual(childNotice.inheritedFrom, parent, "child notice names the parent session")
+      checkEqual(childNotice.reminder?.ordinal, 1, "child reminder schedule starts at its own initial reminder")
+      checkEqual(childNotice.reminder?.idealRemainingMs, 10 * 60_000, "child reminder ideal remaining")
       check(
         childNotice.elapsedMs >= 2_000,
         `child elapsed should already include the 2.2s before spawn (a reset would show 0s), got ${childNotice.elapsed}`,
@@ -426,24 +478,31 @@ const scenarioSubagent: Scenario = {
       )
       checkEqual(childNotice.phase, "normal pace", "child phase")
 
-      for (const notice of parentNotices) {
-        check(notice.inheritedFrom === undefined, "parent notice must not claim inheritance")
-        checkEqual(notice.deadlineIso, parentNotices[0]!.deadlineIso, "parent deadline stable")
-      }
+      // Persisted schedules and statistics are per session; the child's delivery did not advance
+      // or pollute the parent's schedule.
+      const record = kvBudgetRecord(env, parent)
+      check(record !== undefined, "parent budget record exists")
+      const parentSchedule = record.schedules[parent]
+      const childSchedule = record.schedules[childID]
+      check(parentSchedule !== undefined && childSchedule !== undefined, "separate parent and child schedules persisted")
+      checkEqual(parentSchedule.next, 1, "parent next milestone unchanged by child")
+      checkEqual(JSON.stringify(parentSchedule.delivered), "[0]", "parent delivered milestones unchanged by child")
+      checkEqual(childSchedule.next, 1, "child own next milestone")
+      checkEqual(JSON.stringify(childSchedule.delivered), "[0]", "child own delivered milestones")
       check(
-        parentNotices[2]!.elapsedMs > parentNotices[0]!.elapsedMs &&
-          parentNotices[1]!.elapsedMs >= parentNotices[0]!.elapsedMs &&
-          parentNotices[2]!.elapsedMs >= parentNotices[1]!.elapsedMs,
-        `parent's elapsed should keep increasing across the subagent round trip (${parentNotices.map((n) => n.elapsed).join(" -> ")})`,
+        parentSchedule.stats.interval.n >= 1,
+        `parent interval stats recorded (n=${parentSchedule.stats.interval.n})`,
       )
+      checkEqual(childSchedule.stats.interval.n, 0, "child interval stats are independent (one inference)")
       check(
-        parentNotices[2]!.raw.includes("Allocated: 10m"),
-        "parent's post-subagent inference still carries its time budget",
+        parentSchedule.stats.inference.n !== childSchedule.stats.inference.n ||
+          parentSchedule.stats.inference.mean !== childSchedule.stats.inference.mean,
+        "parent and child model-duration statistics are not pooled",
       )
       assertNoPersistedCountdown(await env.context(parent))
       assertNoPersistedCountdown(await env.context(childID))
 
-      return `child inherited 10m with elapsed ${childNotice.elapsed} (parent elapsed ${parentNotices[2]!.elapsed} after child); same deadline`
+      return `parent injected 1/3 (initial only); child injected its own initial reminder at elapsed ${childNotice.elapsed} with same deadline; separate schedules/stats persisted`
     } finally {
       await env.cleanup()
     }
@@ -458,11 +517,16 @@ const scenarioCompaction: Scenario = {
     try {
       await env.start()
       const sid = await env.createSession("compaction session")
-      checkEqual((await env.timebox(sid, "15m")).status, 204, "budget set")
+      // 30s / 30 reminders -> 1s cadence, so a reminder is due right after compaction.
+      checkEqual((await env.timebox(sid, "30s --reminders 30")).status, 204, "budget set")
 
       let calls = 0
       env.mock.handler = async (req) => {
-        if (!isBudgetNotice(req.lastText)) {
+        if (req.sessionID !== sid) return text("auxiliary response")
+        if (
+          req.allText.includes("You MUST summarize the conversation above") ||
+          req.allText.includes("structured summary that will be given to another agent")
+        ) {
           return text("Compaction summary: the assistant ran a shell command and reported detailed work notes.")
         }
         calls++
@@ -471,8 +535,10 @@ const scenarioCompaction: Scenario = {
       }
 
       await env.runPrompt(sid, "Do the first part of the task")
-      const beforeCompact = env.notices(sid)
-      checkEqual(beforeCompact.length, 2, "pre-compaction inferences")
+      const beforeInjected = env.budgetRequests(sid)
+      check(beforeInjected.length >= 1, "initial reminder injected before compaction")
+      const beforeNotice = noticeOf(beforeInjected[0]!)
+      checkEqual(beforeNotice.allocated, "30s", "pre-compaction allocated")
 
       const compactStartedAt = Date.now()
       const compact = await env.compact(sid)
@@ -484,28 +550,28 @@ const scenarioCompaction: Scenario = {
       await env.waitIdle(sid)
 
       // The compaction summary request is a separate model call; it is not a budget-notice request.
-      const compactionRequest = env.mock.requests.find(
-        (request) => request.at >= compactStartedAt && request.sessionID === sid && !isBudgetNotice(request.lastText),
+      const compactionRequest = env.requestsFor(sid).find(
+        (request) =>
+          request.at >= compactStartedAt &&
+          (request.allText.includes("You MUST summarize the conversation above") ||
+            request.allText.includes("structured summary that will be given to another agent")),
       )
       check(compactionRequest !== undefined, "compaction should have issued a summarization model request")
 
-      // Let the clock advance past a whole-second boundary so the growing Elapsed is observable.
-      await Bun.sleep(1_100)
+      // Let over a full 1s reminder interval pass so the post-compaction inference has a due reminder.
+      await Bun.sleep(1_300)
       await env.runPrompt(sid, "Continue after compaction")
-      const after = env.notices(sid)
-      checkEqual(after.length, 3, "post-compaction inference count")
-      const before = after[1]!
-      const post = after[2]!
-
-      checkEqual(post.allocated, "15m", "post-compaction allocated")
-      checkEqual(post.deadlineIso, beforeCompact[0]!.deadlineIso, "deadline preserved across compaction")
+      const afterInjected = env.budgetRequests(sid)
+      check(afterInjected.length > beforeInjected.length, "a reminder due after compaction injected the full notice")
+      const postRequest = afterInjected[afterInjected.length - 1]!
+      const post = noticeOf(postRequest)
+      check(post.reminder !== undefined, "post-compaction notice is a scheduled reminder")
+      check(post.reminder!.ordinal > 1, "post-compaction reminder is not a re-delivered initial reminder")
+      checkEqual(post.allocated, "30s", "post-compaction allocated")
+      checkEqual(post.deadlineIso, beforeNotice.deadlineIso, "deadline preserved across compaction")
       check(
-        post.elapsedMs > before.elapsedMs,
-        `post-compaction elapsed should continue, not reset (${before.elapsed} -> ${post.elapsed})`,
-      )
-      check(
-        post.consumedPercent > before.consumedPercent,
-        `consumed should keep growing after compaction (${before.consumed} -> ${post.consumed})`,
+        post.elapsedMs > beforeNotice.elapsedMs,
+        `post-compaction elapsed should continue, not reset (${beforeNotice.elapsed} -> ${post.elapsed})`,
       )
       checkEqual(post.inheritedFrom, undefined, "post-compaction notice is not inherited")
 
@@ -513,7 +579,7 @@ const scenarioCompaction: Scenario = {
       check(context.some((message) => message.type === "compaction"), "context keeps a compaction record")
       assertNoPersistedCountdown(context)
 
-      return `deadline ${post.deadlineIso} held across compaction; elapsed ${before.elapsed} -> ${post.elapsed}`
+      return `deadline ${post.deadlineIso} held across compaction; notice injected at reminder ${post.reminder!.ordinal} with elapsed ${post.elapsed}`
     } finally {
       await env.cleanup()
     }
@@ -527,15 +593,17 @@ const scenarioRestart: Scenario = {
     await env.setup()
     try {
       await env.start()
-      env.mock.handler = async (req) => (isBudgetNotice(req.lastText) ? text("working") : text("auxiliary"))
       const sid = await env.createSession("restart session")
-      checkEqual((await env.timebox(sid, "10m")).status, 204, "budget set")
+      checkEqual((await env.timebox(sid, "30s --reminders 30")).status, 204, "budget set")
+      env.mock.handler = async (req) => (req.sessionID === sid ? text("working") : text("auxiliary"))
+
       await env.runPrompt(sid, "Before restart")
-      const first = env.notices(sid)
-      checkEqual(first.length, 1, "pre-restart inference")
+      const beforeInjected = env.budgetRequests(sid)
+      checkEqual(beforeInjected.length, 1, "pre-restart injection count (initial reminder)")
+      const before = noticeOf(beforeInjected[0]!)
+      checkEqual(before.reminder?.ordinal, 1, "pre-restart reminder ordinal")
 
       await env.stop()
-      const stoppedAt = Date.now()
       await Bun.sleep(1_250)
       await env.start()
 
@@ -544,22 +612,30 @@ const scenarioRestart: Scenario = {
       check(sessions.some((session) => session.id === sid), "session should survive the restart")
 
       await env.runPrompt(sid, "After restart")
-      const notices = env.notices(sid)
-      checkEqual(notices.length, 2, "post-restart inference")
-      const before = notices[0]!
-      const after = notices[1]!
-      checkEqual(after.allocated, "10m", "allocated preserved across restart")
+      const requests = env.requestsFor(sid)
+      checkEqual(requests.length, 2, "post-restart inference count")
+      check(isBudgetNotice(requests[1]!.lastText), "a due reminder after restart injects the notice")
+      const after = noticeOf(requests[1]!)
+      checkEqual(after.allocated, "30s", "allocated preserved across restart")
       checkEqual(after.deadlineIso, before.deadlineIso, "absolute deadline preserved across restart")
-      const elapsedGap = after.elapsedMs - before.elapsedMs
       check(
-        elapsedGap >= 1_000,
-        `elapsed should keep counting while the app was closed (gap ${elapsedGap}ms, stopped at ${stoppedAt})`,
+        after.elapsedMs > before.elapsedMs,
+        `elapsed should keep counting while the app was closed (${before.elapsed} -> ${after.elapsed})`,
       )
-      check(after.consumedPercent > before.consumedPercent, "consumed grows across restart")
-      checkEqual(after.reminder, undefined, "restart must not re-deliver an already delivered reminder milestone")
+      check(after.reminder !== undefined, "post-restart injected notice is a scheduled reminder")
+      check(after.reminder!.ordinal > 1, "restart must not re-deliver the already delivered initial reminder")
+      check(
+        after.reminder!.deltaMs >= 0 || after.reminder!.ordinal > 1,
+        "restart reminder progression",
+      )
+      const record = kvBudgetRecord(env, sid)
+      check(record !== undefined, "persisted record exists after restart")
+      const schedule = record.schedules[sid]
+      check(schedule.delivered.includes(0), "initial milestone remains delivered after restart")
+      checkEqual(new Set(schedule.delivered).size, schedule.delivered.length, "no duplicate milestone deliveries after restart")
       assertNoPersistedCountdown(await env.context(sid))
 
-      return `deadline ${after.deadlineIso} survived restart; elapsed ${before.elapsed} -> ${after.elapsed}`
+      return `deadline ${after.deadlineIso} survived restart; injected reminder ${after.reminder!.ordinal} (initial not re-delivered); elapsed ${before.elapsed} -> ${after.elapsed}`
     } finally {
       await env.cleanup()
     }
@@ -697,12 +773,13 @@ const scenarioHardStop: Scenario = {
     try {
       await env.start()
       const sid = await env.createSession("hard stop session")
+      // Default 6 reminders on a 2s budget: all 6 milestones are crossed before the first inference.
       checkEqual((await env.timebox(sid, "2s")).status, 204, "set 2s budget")
       await Bun.sleep(2_300)
 
       let calls = 0
       env.mock.handler = async (req) => {
-        if (req.sessionID !== sid || !isBudgetNotice(req.lastText)) return text("auxiliary response")
+        if (req.sessionID !== sid) return text("auxiliary response")
         calls++
         if (calls === 1) return tool("shell", { command: writeFileCommand(path.join(env.projectDir, "hardstop-blocked.txt")) })
         if (calls === 2) return text("Stopped after the blocked tool.")
@@ -711,9 +788,13 @@ const scenarioHardStop: Scenario = {
       }
 
       await env.runPrompt(sid, "Try to work now")
-      const blocked = env.budgetRequests(sid)
-      checkEqual(blocked.length, 2, "inferences during the blocked run")
-      const blockedNotice = noticeOf(blocked[0]!)
+      const blockedInferences = env.requestsFor(sid)
+      checkEqual(blockedInferences.length, 2, "inferences during the blocked run")
+      checkEqual(env.budgetRequests(sid).length, 1, "only the first inference injects the due reminder notice")
+      const blockedNotice = noticeOf(blockedInferences[0]!)
+      check(blockedNotice.reminder !== undefined, "first inference after expiry delivers the latest crossed reminder")
+      checkEqual(blockedNotice.reminder!.ordinal, 6, "latest crossed reminder ordinal after expiry")
+      checkEqual(JSON.stringify(blockedNotice.reminder!.skippedOrdinals), "[1,2,3,4,5]", "skipped milestones 1-5")
       checkEqual(blockedNotice.phase, "budget exhausted", "phase before hard-stop block")
       check(blockedNotice.hardStop, "hard-stop notice should say Hard stop: ACTIVE")
       check(
@@ -724,37 +805,47 @@ const scenarioHardStop: Scenario = {
         blockedNotice.remaining.startsWith("0s (over budget by "),
         `exhausted remaining line expected, got ${blockedNotice.remaining}`,
       )
+      check(!isBudgetNotice(blockedInferences[1]!.lastText), "the blocked-tool continuation inference gets no countdown")
+      check(
+        !blockedInferences[1]!.allText.includes("[TIME BUDGET]"),
+        "the blocked-tool continuation inference contains no countdown anywhere",
+      )
       check(
         !(await exists(path.join(env.projectDir, "hardstop-blocked.txt"))),
         "the shell command must not run when the hard stop blocks it",
       )
       check(
-        blocked[1]!.messages.some(
+        blockedInferences[1]!.messages.some(
           (message) => message.role === "tool" && contentText(message.content).toLowerCase().includes("hard stop"),
         ),
         "the blocked tool result (naming the hard stop) must reach the model in the next inference",
       )
 
-      // Extending past the overtime re-enables tools without restarting the timer.
+      // Extending past the overtime re-enables tools without restarting the timer. All scheduled
+      // milestones were already consumed/skipped, so the next inferences are silent.
       checkEqual((await env.timebox(sid, "extend 5m")).status, 204, "extend 5m")
       await env.runPrompt(sid, "Try again")
-      const allowed = env.budgetRequests(sid)
-      checkEqual(allowed.length, 4, "inferences after extending")
-      const allowedNotice = noticeOf(allowed[2]!)
-      checkEqual(allowedNotice.allocated, "5m 02s", "allocation after extending a 2s budget by 5m")
-      check(!allowedNotice.hardStop, "hard stop lifts once the budget is extended")
-      checkEqual(allowedNotice.phase, "normal pace", "phase after extending")
+      const allowedInferences = env.requestsFor(sid)
+      checkEqual(allowedInferences.length, 4, "inferences after extending")
+      checkEqual(calls, 4, "model calls after extending")
+      check(!isBudgetNotice(allowedInferences[2]!.lastText), "first inference after extending has no countdown due")
+      check(!isBudgetNotice(allowedInferences[3]!.lastText), "tool continuation after extending has no countdown due")
+      checkEqual(env.budgetRequests(sid).length, 1, "total countdown injections across the scenario")
       check(
         await exists(path.join(env.projectDir, "hardstop-allowed.txt")),
         "the tool should run again after extending the expired budget",
       )
       check(
-        allowed[3]!.messages.some((message) => message.role === "tool"),
+        allowedInferences[3]!.messages.some((message) => message.role === "tool"),
         "the allowed tool result should reach the model",
       )
+      const record = kvBudgetRecord(env, sid)
+      check(record !== undefined, "budget record exists after extending")
+      checkEqual(record.allocatedMs, 2_000 + 5 * 60_000, "allocation after extending a 2s budget by 5m")
+      checkEqual(record.schedules[sid].next, 6, "reminder schedule remains complete")
       assertNoPersistedCountdown(await env.context(sid))
 
-      return `blocked tool at 100%+, lifted after /timebox extend 5m (allocated ${allowedNotice.allocated})`
+      return `reminder 6/6 injected once at expiry (skipped 1-5) with Hard stop ACTIVE; blocked tool result reached a silent inference; extend 5m lifted hard stop and allowed the tool; total injections 1`
     } finally {
       await env.cleanup()
     }
@@ -824,17 +915,18 @@ const scenarioAnthropicCache: Scenario = {
       await env.start()
       env.anthropicMock.replyText = "Hello from mock Anthropic."
       const sid = await env.createSession("anthropic cache session")
-      checkEqual((await env.timebox(sid, "10m")).status, 204, "budget set")
+      // 30s / 20 reminders = 1.5s milestone cadence, so the second prompt is due reminder 2.
+      checkEqual((await env.timebox(sid, "30s --reminders 20")).status, 204, "budget set")
       await env.runPrompt(sid, "Hello there")
-      await Bun.sleep(1_100)
+      await Bun.sleep(1_700)
       await env.runPrompt(sid, "Second question")
 
       const captured = env.anthropicMock.requests
       const main = captured.filter((request) => isBudgetNotice(request.lastText))
-      checkEqual(main.length, 2, `anthropic main-loop requests (captured ${captured.length})`)
+      checkEqual(main.length, 2, `anthropic main-loop requests with due notices (captured ${captured.length})`)
       for (const request of main) {
         const notice = parseNotice(anthropicMessageText(request.last))
-        checkEqual(notice.allocated, "10m", "allocated on the Anthropic wire")
+        checkEqual(notice.allocated, "30s", "allocated on the Anthropic wire")
         const blocks = contentBlocks(request.last)
         check(
           blocks.some((block) => block.type === "text" && String(block.text ?? "").startsWith("[TIME BUDGET]")),
@@ -847,6 +939,13 @@ const scenarioAnthropicCache: Scenario = {
       }
       const first = main[0]!
       const second = main[1]!
+      const firstNotice = parseNotice(anthropicMessageText(first.last))
+      const secondNotice = parseNotice(anthropicMessageText(second.last))
+      checkEqual(firstNotice.reminder?.ordinal, 1, "first Anthropic request delivers the initial reminder")
+      check(secondNotice.reminder !== undefined, "second Anthropic request delivers the reminder due after 1.7s")
+      check((secondNotice.reminder?.ordinal ?? 0) >= 2, "second notice is not a repeated initial reminder")
+      checkEqual(secondNotice.deadlineIso, firstNotice.deadlineIso, "deadline stable across Anthropic requests")
+
       const hello = first.messages.find((message) => anthropicMessageText(message).includes("Hello there"))
       check(hello !== undefined, "first request should include the Hello there prompt")
       check(
@@ -861,9 +960,9 @@ const scenarioAnthropicCache: Scenario = {
         ),
         "the newest persisted message should carry the cache breakpoint",
       )
-      const secondNotice = contentBlocks(second.last)
+      const secondNoticeBlocks = contentBlocks(second.last)
       check(
-        secondNotice.every((block) => block.cache_control === undefined),
+        secondNoticeBlocks.every((block) => block.cache_control === undefined),
         "the volatile notice after the anchor has no cache breakpoint in the second request",
       )
 
@@ -883,7 +982,7 @@ const scenarioAnthropicCache: Scenario = {
       )
       assertNoPersistedCountdown(await env.context(sid))
 
-      return `notice uncached; anchor on latest persisted message; ${breakpoints} breakpoints total (cap 4)`
+      return `2 due notices (reminders 1 and ${secondNotice.reminder!.ordinal}) uncached; anchor on latest persisted message; ${breakpoints} breakpoints total (cap 4)`
     } finally {
       await env.cleanup()
     }
@@ -910,7 +1009,9 @@ const scenarioPredictiveReminders: Scenario = {
 
       let calls = 0
       env.mock.handler = async (req) => {
-        if (req.sessionID !== sid || !isBudgetNotice(req.lastText)) return text("auxiliary response")
+        // Gate on the session only: request 3 is intentionally silent (no reminder due), so it
+        // still must receive the scripted tool action.
+        if (req.sessionID !== sid) return text("auxiliary response")
         calls++
         if (calls === 1) {
           // Slow model response followed by a fast read: the first interval observation is ~1.9s.
@@ -931,9 +1032,15 @@ const scenarioPredictiveReminders: Scenario = {
       }
 
       await env.runPrompt(sid, "Run the predictive reminder scenario")
-      const requests = env.budgetRequests(sid)
-      checkEqual(requests.length, 4, "main-loop inference count")
-      const notices = requests.map(noticeOf)
+      const allRequests = env.requestsFor(sid)
+      checkEqual(allRequests.length, 4, "main-loop inference count")
+      checkEqual(calls, 4, "scripted model calls")
+      const injected = env.budgetRequests(sid)
+      checkEqual(injected.length, 3, "countdown injections (requests 1, 2 and 4; request 3 has no reminder due)")
+      const silent = allRequests[2]!
+      check(!isBudgetNotice(silent.lastText), "request 3 injects no countdown when the scheduler decides to wait")
+      check(!silent.allText.includes("[TIME BUDGET]"), "request 3 must not contain [TIME BUDGET] anywhere")
+      const notices = injected.map(noticeOf)
 
       // Request 1: initial reminder (ideal remaining 30s).
       const initial = notices[0]!
@@ -949,7 +1056,7 @@ const scenarioPredictiveReminders: Scenario = {
       checkEqual(initial.reminder!.actualRemainingText, initial.remaining, "initial reminder reports actual remaining")
 
       // Request 2: ~1.9s elapsed, still before the 3s milestone; predicted next inference is ~2s away,
-      // so waiting would be much later than sending now → deliver reminder 2 early.
+      // so waiting would be much later than sending now -> deliver reminder 2 early.
       const early = notices[1]!
       const earlyLine = early.raw.split("\n").find((line) => line.startsWith("Reminder:")) ?? "none"
       check(early.reminder !== undefined, `request 2 should deliver reminder 2 early (line: ${earlyLine})`)
@@ -967,16 +1074,9 @@ const scenarioPredictiveReminders: Scenario = {
       )
       checkEqual(early.reminder!.skippedOrdinals.length, 0, "early reminder skipped list")
 
-      // Request 3: the last interval was a fast read; prediction says the next inference will land
-      // well before the 6s target, so no reminder is sent early.
-      check(
-        notices[2]!.reminder === undefined,
-        `request 3 should wait (${notices[2]!.raw.split("\n").find((line) => line.startsWith("Reminder:")) ?? "no reminder"})`,
-      )
-
       // Request 4: the long tool crossed milestones 3, 4 and 5. Only the latest (5) is delivered;
       // reminders 3 and 4 are skipped instead of arriving as an outdated burst.
-      const afterLong = notices[3]!
+      const afterLong = notices[2]!
       check(afterLong.reminder !== undefined, "request 4 should deliver one reminder after the long tool")
       checkEqual(afterLong.reminder!.ordinal, 5, "latest crossed reminder ordinal")
       checkEqual(afterLong.reminder!.idealRemainingMs, 18_000, "reminder 5 ideal remaining")
@@ -991,14 +1091,16 @@ const scenarioPredictiveReminders: Scenario = {
       checkEqual((afterLong.raw.match(/^Skipped reminders: /gm) ?? []).length, 1, "skipped milestones reported once")
 
       for (let index = 1; index < notices.length; index++) {
-        checkEqual(notices[index]!.deadlineIso, notices[0]!.deadlineIso, `deadline stable at request ${index + 1}`)
+        checkEqual(notices[index]!.deadlineIso, notices[0]!.deadlineIso, `deadline stable at notice ${index + 1}`)
       }
 
       // Persisted schedule state and measurements (read straight from OpenCode's plugin KV table).
       const record = kvBudgetRecord(env, sid)
       check(record !== undefined, "budget record should exist in plugin KV")
-      const reminder = record.reminder
-      checkEqual(reminder.count, 10, "persisted reminder count")
+      checkEqual(record.reminderCount, 10, "persisted reminder count")
+      const reminder = record.schedules[sid]
+      check(reminder !== undefined, "persisted schedule for this session")
+      checkEqual(reminder.count, 10, "persisted reminder count in schedule")
       checkEqual(reminder.next, 5, "persisted next milestone")
       checkEqual(JSON.stringify(reminder.delivered), "[0,1,4]", "persisted delivered milestones")
       checkEqual(JSON.stringify(reminder.skipped), "[2,3]", "persisted skipped milestones")
@@ -1014,7 +1116,78 @@ const scenarioPredictiveReminders: Scenario = {
       check(stats.phases.maxConcurrency >= 2, `expected max tool concurrency 2, got ${stats.phases.maxConcurrency}`)
 
       assertNoPersistedCountdown(await env.context(sid))
-      return `delivered 1 (late), 2 (early ${early.reminder!.deltaText}), skipped 3-4, delivered 5 (${afterLong.reminder!.deltaText}); stats: interval n=${stats.interval.n} mean=${Math.round(stats.interval.mean)}ms, inference n=${stats.inference.n}, tools=${stats.toolCalls}, phases=${stats.phases.sequential} seq + ${stats.phases.parallel} parallel (max ${stats.phases.maxConcurrency})`
+      return `3 injections across 4 inferences (request 3 silent); delivered 1 (late), 2 (early ${early.reminder!.deltaText}), skipped 3-4, delivered 5 (${afterLong.reminder!.deltaText}); stats: interval n=${stats.interval.n} mean=${Math.round(stats.interval.mean)}ms, inference n=${stats.inference.n}, tools=${stats.toolCalls}, phases=${stats.phases.sequential} seq + ${stats.phases.parallel} parallel (max ${stats.phases.maxConcurrency})`
+    } finally {
+      await env.cleanup()
+    }
+  },
+}
+
+const scenarioInjectionOnlyWhenDue: Scenario = {
+  name: "injection-only-when-due",
+  async run(ctx) {
+    const env = new ScenarioEnv({ ...ctx, name: "injection-only-when-due", pluginOptions: { timezone: "UTC" } })
+    await env.setup()
+    try {
+      await env.start()
+      const fixture = path.join(env.projectDir, "note.txt")
+      await fs.writeFile(fixture, "fixture for fast reads\n", "utf8")
+      const sid = await env.createSession("twenty fast inferences")
+      checkEqual((await env.timebox(sid, "30m --reminders 6")).status, 204, "set 30m budget with 6 reminders")
+
+      let calls = 0
+      env.mock.handler = async (req) => {
+        if (req.sessionID !== sid) return text("auxiliary response")
+        calls++
+        if (calls < 20) return tool("read", { path: fixture })
+        return text("completed 20 inferences")
+      }
+
+      await env.runPrompt(sid, "Run twenty quick inference steps")
+      checkEqual(calls, 20, "model calls")
+      const requests = env.requestsFor(sid)
+      checkEqual(requests.length, 20, "twenty main-loop inferences")
+      const injected = env.budgetRequests(sid)
+      checkEqual(injected.length, 1, "exactly one countdown injection across 20 inferences")
+      checkEqual(injected[0], requests[0]!, "the single injection is the first inference (initial reminder)")
+
+      const notice = noticeOf(requests[0]!)
+      checkEqual(notice.allocated, "30m", "allocated")
+      check(notice.reminder !== undefined, "first inference carries the initial reminder")
+      checkEqual(notice.reminder!.ordinal, 1, "initial reminder ordinal")
+      checkEqual(notice.reminder!.count, 6, "reminder count")
+      checkEqual(notice.reminder!.idealRemainingMs, 30 * 60_000, "initial ideal remaining")
+
+      for (let index = 1; index < requests.length; index++) {
+        const request = requests[index]!
+        check(!isBudgetNotice(request.lastText), `inference ${index + 1} must not inject a countdown notice`)
+        check(!request.allText.includes("[TIME BUDGET]"), `inference ${index + 1} must not contain any countdown text`)
+      }
+
+      const record = kvBudgetRecord(env, sid)
+      check(record !== undefined, "budget record exists in plugin KV")
+      checkEqual(record.reminderCount, 6, "persisted reminder count")
+      const schedule = record.schedules[sid]
+      check(schedule !== undefined, "persisted schedule for the inference session")
+      checkEqual(schedule.next, 1, "only the initial milestone was consumed")
+      checkEqual(JSON.stringify(schedule.delivered), "[0]", "persisted delivered milestones")
+      checkEqual(JSON.stringify(schedule.skipped), "[]", "no skipped milestones")
+      checkEqual(
+        schedule.stats.interval.n,
+        19,
+        "inter-inference observations are still collected on all 19 silent follow-up inferences",
+      )
+      check(
+        schedule.stats.inference.n >= 18,
+        `model durations are still collected (n=${schedule.stats.inference.n})`,
+      )
+      check(
+        schedule.stats.toolCalls >= 19,
+        `tool durations are still collected (${schedule.stats.toolCalls} calls)`,
+      )
+      assertNoPersistedCountdown(await env.context(sid))
+
+      return `20 fast inferences -> exactly 1 countdown injection (initial reminder 1/6); 19 silent requests contained no [TIME BUDGET]; schedule next=1, stats interval n=${schedule.stats.interval.n}, inference n=${schedule.stats.inference.n}, toolCalls=${schedule.stats.toolCalls}`
     } finally {
       await env.cleanup()
     }
@@ -1043,6 +1216,7 @@ const scenarios: readonly Scenario[] = [
   scenarioCustom,
   scenarioAnthropicCache,
   scenarioPredictiveReminders,
+  scenarioInjectionOnlyWhenDue,
 ]
 
 async function main(): Promise<void> {

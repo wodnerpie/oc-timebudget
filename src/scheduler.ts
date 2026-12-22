@@ -77,6 +77,8 @@ export interface ReminderState {
   readonly delivered: ReadonlyArray<number>
   /** Indices of milestones skipped so they would not be delivered as an outdated burst. */
   readonly skipped: ReadonlyArray<number>
+  /** Whether the optional final expiration notice (outside `count`) was already delivered. */
+  readonly expirationDelivered: boolean
   readonly stats: SchedulerStats
 }
 
@@ -97,7 +99,7 @@ export function emptySchedulerStats(): SchedulerStats {
 
 export function createReminderState(count: number): ReminderState {
   const normalized = normalizeReminderCount(count)
-  return { count: normalized, next: 0, delivered: [], skipped: [], stats: emptySchedulerStats() }
+  return { count: normalized, next: 0, delivered: [], skipped: [], expirationDelivered: false, stats: emptySchedulerStats() }
 }
 
 export function cloneReminderState(state: ReminderState): ReminderState {
@@ -106,6 +108,7 @@ export function cloneReminderState(state: ReminderState): ReminderState {
     next: state.next,
     delivered: [...state.delivered],
     skipped: [...state.skipped],
+    expirationDelivered: state.expirationDelivered,
     stats: {
       interval: { ...state.stats.interval },
       inference: { ...state.stats.inference },
@@ -165,7 +168,6 @@ export function hasPendingObservations(pending: PendingObservations): boolean {
 
 /** Fold observations into the rolling statistics. Pure: returns a new ReminderState. */
 export function applyPendingObservations(state: ReminderState, pending: PendingObservations): ReminderState {
-  if (state.count <= 0) return state
   let stats: SchedulerStats = { ...state.stats, phases: { ...state.stats.phases } }
   if (pending.intervalMs !== undefined) {
     stats = { ...stats, interval: observeValue(stats.interval, pending.intervalMs) }
@@ -411,6 +413,7 @@ export function isReminderState(value: unknown): value is ReminderState {
   const state = value as Record<string, unknown>
   if (!isCount(state.count, MAX_REMINDERS) || !isCount(state.next) || state.next > state.count) return false
   if (!isIndexList(state.delivered) || !isIndexList(state.skipped)) return false
+  if (typeof state.expirationDelivered !== "boolean") return false
   const delivered = state.delivered as number[]
   const skipped = state.skipped as number[]
   if (delivered.length + skipped.length !== state.next) return false

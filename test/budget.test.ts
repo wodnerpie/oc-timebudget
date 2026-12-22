@@ -31,8 +31,8 @@ const T0 = Date.parse("2026-12-22T14:30:00.000Z")
 const HOUR = 3_600_000
 const MINUTE = 60_000
 
-describe("BudgetRecord v2", () => {
-  test("creates a record whose deadline is start + allocation, with a reminder schedule", () => {
+describe("BudgetRecord v3", () => {
+  test("creates a record whose deadline is start + allocation, with per-session schedules map", () => {
     const record = createBudgetRecord(T0, 3 * HOUR, 6)
     expect(record).toEqual({
       v: RECORD_VERSION,
@@ -40,21 +40,22 @@ describe("BudgetRecord v2", () => {
       startedAt: T0,
       deadlineAt: T0 + 3 * HOUR,
       updatedAt: T0,
-      reminder: createReminderState(6),
+      reminderCount: 6,
+      schedules: {},
     })
     expect(isBudgetRecord(record)).toBe(true)
   })
 
-  test("extends allocation and deadline while preserving the start time and reminder state", () => {
+  test("extends allocation and deadline while preserving reminder count and session schedules", () => {
     const record = createBudgetRecord(T0, 3 * HOUR, 6)
+    const stats = applyPendingObservations(createReminderState(6), {
+      ...emptyPendingObservations(),
+      intervalMs: 5_000,
+    }).stats
+    const schedule = { ...createReminderState(6), next: 2, delivered: [0, 1], stats }
     const withProgress: BudgetRecord = {
       ...record,
-      reminder: {
-        ...record.reminder,
-        next: 2,
-        delivered: [0, 1],
-        stats: applyPendingObservations(record.reminder, { ...emptyPendingObservations(), intervalMs: 5_000 }).stats,
-      },
+      schedules: { ses_parent: schedule, ses_child: { ...createReminderState(6), next: 1, delivered: [0] } },
     }
     const later = T0 + 40 * MINUTE
     const extended = extendBudgetRecord(withProgress, 30 * MINUTE, later)
@@ -62,56 +63,86 @@ describe("BudgetRecord v2", () => {
     expect(extended.allocatedMs).toBe(3.5 * HOUR)
     expect(extended.deadlineAt).toBe(T0 + 3.5 * HOUR)
     expect(extended.updatedAt).toBe(later)
-    expect(extended.reminder.count).toBe(6)
-    expect(extended.reminder.next).toBe(2)
-    expect(extended.reminder.delivered).toEqual([0, 1])
-    expect(extended.reminder.stats).toEqual(withProgress.reminder.stats)
+    expect(extended.reminderCount).toBe(6)
+    expect(extended.schedules.ses_parent!.next).toBe(2)
+    expect(extended.schedules.ses_parent!.delivered).toEqual([0, 1])
+    expect(extended.schedules.ses_parent!.stats).toEqual(stats)
+    expect(extended.schedules.ses_child!.delivered).toEqual([0])
     // Cloned, not shared.
-    expect(extended.reminder).not.toBe(withProgress.reminder)
-    expect(extended.reminder.delivered).not.toBe(withProgress.reminder.delivered)
-    expect(extended.reminder.stats).not.toBe(withProgress.reminder.stats)
+    expect(extended.schedules).not.toBe(withProgress.schedules)
+    expect(extended.schedules.ses_parent).not.toBe(withProgress.schedules.ses_parent)
+    expect(extended.schedules.ses_parent!.delivered).not.toBe(withProgress.schedules.ses_parent!.delivered)
+    expect(extended.schedules.ses_parent!.stats).not.toBe(withProgress.schedules.ses_parent!.stats)
     expect(isBudgetRecord(extended)).toBe(true)
   })
 
   test("rejects malformed records", () => {
     const good = createBudgetRecord(T0, HOUR, 6)
+    const validSchedule = createReminderState(6)
+    const withSchedule = { ...good, schedules: { ses_a: validSchedule } }
     const bad: unknown[] = [
       null,
       undefined,
       "record",
       [],
       { ...good, v: 1 },
+      { ...good, v: 2 },
       { ...good, allocatedMs: 0 },
       { ...good, allocatedMs: -1 },
       { ...good, allocatedMs: Number.NaN },
       { ...good, startedAt: "soon" },
       { ...good, deadlineAt: good.deadlineAt + 1 },
       { ...good, updatedAt: -1 },
-      { ...good, reminder: undefined },
-      { ...good, reminder: { ...good.reminder, next: 7 } },
-      { ...good, reminder: { ...good.reminder, count: 101 } },
-      { ...good, reminder: { ...good.reminder, next: 1, delivered: [] } },
-      { ...good, reminder: { ...good.reminder, stats: {} } },
+      { ...good, reminderCount: -1 },
+      { ...good, reminderCount: 101 },
+      { ...good, reminderCount: 2.5 },
+      { ...good, schedules: undefined },
+      { ...good, schedules: [] },
+      { ...withSchedule, schedules: { "": validSchedule } },
+      { ...withSchedule, schedules: { ses_a: { ...validSchedule, next: 7 } } },
+      { ...withSchedule, schedules: { ses_a: { ...validSchedule, count: 101 } } },
+      { ...withSchedule, schedules: { ses_a: { ...validSchedule, next: 1, delivered: [] } } },
+      { ...withSchedule, schedules: { ses_a: { ...validSchedule, stats: {} } } },
+      { ...withSchedule, reminderCount: 5 },
     ]
     for (const value of bad) expect(isBudgetRecord(value)).toBe(false)
+    expect(isBudgetRecord(withSchedule)).toBe(true)
   })
 
-  test("decodes legacy V1 records as V2 with reminders disabled", () => {
+  test("decodes legacy V1 records with reminders disabled", () => {
     const legacy = { v: 1, allocatedMs: HOUR, startedAt: T0, deadlineAt: T0 + HOUR, updatedAt: T0 }
     expect(isBudgetRecord(legacy)).toBe(false)
-    const decoded = decodeBudgetRecord(legacy)
-    expect(decoded).toEqual({
+    expect(decodeBudgetRecord(legacy)).toEqual({
       v: RECORD_VERSION,
       allocatedMs: HOUR,
       startedAt: T0,
       deadlineAt: T0 + HOUR,
       updatedAt: T0,
-      reminder: createReminderState(0),
+      reminderCount: 0,
+      schedules: {},
     })
     expect(decodeBudgetRecord({ ...legacy, deadlineAt: 0 })).toBeUndefined()
     expect(decodeBudgetRecord("nope")).toBeUndefined()
     const modern = createBudgetRecord(T0, HOUR, 3)
     expect(decodeBudgetRecord(modern)).toBe(modern)
+  })
+
+  test("decodes legacy V2 shared reminder state onto the owner session", () => {
+    const reminder = { ...createReminderState(6), next: 1, delivered: [0] }
+    const legacyV2 = {
+      v: 2,
+      allocatedMs: HOUR,
+      startedAt: T0,
+      deadlineAt: T0 + HOUR,
+      updatedAt: T0,
+      reminder,
+    }
+    const decoded = decodeBudgetRecord(legacyV2, "ses_owner")
+    expect(decoded?.v).toBe(RECORD_VERSION)
+    expect(decoded?.reminderCount).toBe(6)
+    expect(decoded?.schedules.ses_owner).toEqual(reminder)
+    expect(decodeBudgetRecord(legacyV2)?.schedules).toEqual({})
+    expect(decodeBudgetRecord({ ...legacyV2, reminder: undefined })).toBeUndefined()
   })
 })
 
@@ -314,7 +345,7 @@ describe("renderBudgetNotice", () => {
     const small = createBudgetRecord(T0, 30 * MINUTE, 6)
     const lateSnapshot = snapshotBudget(small, T0 + 5 * MINUTE + 2_000) // actual remaining 24m 58s, 2s late
     const latePlan = planReminder({
-      reminder: { ...small.reminder, next: 1 },
+      reminder: { ...createReminderState(6), next: 1 },
       startedAt: T0,
       allocatedMs: small.allocatedMs,
       now: T0 + 5 * MINUTE + 2_000,
@@ -361,7 +392,7 @@ describe("renderBudgetNotice", () => {
     // 12m elapsed: milestones at 5m and 10m are overdue; latest (10m) is delivered, the 5m one skipped.
     const now = T0 + 12 * MINUTE
     const plan = planReminder({
-      reminder: { ...small.reminder, next: 1 },
+      reminder: { ...createReminderState(6), next: 1 },
       startedAt: T0,
       allocatedMs: small.allocatedMs,
       now,
@@ -378,6 +409,12 @@ describe("renderBudgetNotice", () => {
     expect(text).toContain("Reminder: 3 of 6 delivered — ideal remaining 20m; actual remaining 18m; 2m late")
     expect(text).toContain("Skipped reminders: 2 (overtaken during a long step; not sent)")
     expect(text).not.toContain("Reminder: 2 of 6")
+  })
+  test("the optional final expiration notice is distinct from numbered reminders", () => {
+    const text = render(3 * HOUR, { expiration: true })
+    expect(text).toContain("Expiration: final time-budget expiration notice (outside the scheduled reminder count)\n")
+    expect(text).not.toContain("Reminder:")
+    expect(text).toContain("Phase: budget exhausted")
   })
 })
 

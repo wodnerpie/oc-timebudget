@@ -3,9 +3,10 @@
  *
  * Registrations:
  *  - `session.hook("context")` — the agent-loop model-request hook. Runs before every
- *    inference, including tool-driven continuations and retries after compaction. Appends an
- *    ephemeral [TIME BUDGET] notice to the outgoing messages (never persisted), and decides
- *    whether this inference should deliver the next scheduled reminder.
+ *    inference, including tool-driven continuations and retries after compaction. Always
+ *    folds timing observations into this session's durable schedule, but appends an ephemeral
+ *    [TIME BUDGET] notice to the outgoing messages ONLY when a scheduled reminder (or the
+ *    optional final expiration notice) is due at this inference. Never persisted.
  *  - `command.transform` — registers `/timebox` with set / extend / status / cancel and
  *    `--reminders N` predictive reminder scheduling.
  *  - `tool.hook("execute.before"/"execute.after")` — measures tool durations and parallel vs
@@ -16,12 +17,12 @@
  * Zero LLM calls are added: every update is computed from the system clock inside existing hooks.
  */
 import { Plugin } from "@opencode/plugin"
-import { hardStopMessage, renderBudgetNotice, snapshotBudget, tierFor, type BudgetRecord } from "./budget.ts"
+import { hardStopMessage, snapshotBudget, tierFor } from "./budget.ts"
 import { executeTimeboxCommand, type CommandOutcome } from "./commands.ts"
+import { advanceInference } from "./engine.ts"
 import { injectBudgetNotice, type MessageLike } from "./inject.ts"
 import { SessionObserver } from "./observe.ts"
 import { normalizeOptions } from "./options.ts"
-import { applyPendingObservations, planReminder, type ReminderDelivery } from "./scheduler.ts"
 import { createKeyedQueue, createStorageStore, resolveBudget, type StorageLike } from "./store.ts"
 
 export const PLUGIN_ID = "oc-timebudget"
@@ -89,7 +90,11 @@ export function createV2Plugin() {
 
       const resolveFor = (sessionID: string) => resolveBudget(sessionID, store, getParent, options.inheritToSubagents)
 
-      // ---- Per-inference guidance + predictive reminder delivery ---------------------------
+      // ---- Per-inference observation + reminder-only injection ------------------------------
+      // Runs on every agent-loop inference (first step, tool continuations, retries after
+      // compaction). Timing observations are always folded into this session's schedule;
+      // the full notice is appended ONLY when a reminder (or optional expiration notice)
+      // is due at this inference.
       await ctx.session.hook("context", async (event) => {
         const sessionID = String(event.sessionID)
         const now = Date.now()
@@ -109,42 +114,27 @@ export function createV2Plugin() {
           runtime.observer.onInference(now)
           const pending = runtime.observer.drain()
 
-          let record: BudgetRecord = resolution.record
-          let delivery: ReminderDelivery | undefined
-
-          if (record.reminder.count > 0) {
-            const planned = await enqueue(owner, async () => {
-              const fresh = await store.get(owner)
-              if (fresh === undefined || fresh.reminder.count <= 0) return undefined
-              const observed = applyPendingObservations(fresh.reminder, pending)
-              const plan = planReminder({
-                reminder: observed,
-                startedAt: fresh.startedAt,
-                allocatedMs: fresh.allocatedMs,
-                now,
-              })
-              const nextRecord: BudgetRecord = { ...fresh, reminder: plan.reminder }
-              await store.set(owner, nextRecord)
-              return { record: nextRecord, delivery: plan.delivery }
+          const advanced = await enqueue(owner, async () => {
+            const fresh = await store.get(owner)
+            if (fresh === undefined) return undefined
+            const result = advanceInference({
+              record: fresh,
+              sessionID,
+              now,
+              pending,
+              options,
+              inheritedFrom: resolution.inherited ? owner : undefined,
             })
-            // A concurrent /timebox cancel can remove the timer between resolve and planning.
-            if (planned === undefined) return
-            record = planned.record
-            delivery = planned.delivery
-          }
-
-          const snapshot = snapshotBudget(record, now)
-          const text = renderBudgetNotice({
-            snapshot,
-            thresholds: options.thresholds,
-            hardStop: options.hardStop,
-            timezone: options.timezone,
-            inheritedFrom: resolution.inherited ? owner : undefined,
-            reminder: delivery,
+            await store.set(owner, result.record)
+            return result
           })
-          injectBudgetNotice(event.messages as unknown as MessageLike[], text)
+          // A concurrent /timebox cancel can remove the timer between resolve and planning.
+          if (advanced === undefined) return
+          if (advanced.notice !== undefined) {
+            injectBudgetNotice(event.messages as unknown as MessageLike[], advanced.notice)
+          }
         } catch (error) {
-          warn("could not update time budget notice", error)
+          warn("could not update time budget state", error)
         }
       })
 
@@ -245,6 +235,7 @@ export function createV2Plugin() {
                   if (sessionID !== "") {
                     runtimes.delete(sessionID)
                     await store.remove(sessionID)
+                    await store.setCancelled(sessionID, false)
                   }
                   continue
                 }

@@ -10,6 +10,7 @@ describe("normalizeOptions", () => {
   test("returns safe defaults for missing input", () => {
     expect(normalizeOptions(undefined)).toEqual({
       reminders: 6,
+      expirationNotice: false,
       thresholds: { prioritize: 50, verify: 80, finalize: 95 },
       hardStop: false,
       timezone: "local",
@@ -23,6 +24,7 @@ describe("normalizeOptions", () => {
     const options = normalizeOptions(
       {
         reminders: 9,
+        expirationNotice: true,
         thresholds: { prioritize: 40, verify: 70, finalize: 90 },
         hardStop: true,
         timezone: "Europe/Paris",
@@ -32,6 +34,7 @@ describe("normalizeOptions", () => {
     )
     expect(options).toEqual({
       reminders: 9,
+      expirationNotice: true,
       thresholds: { prioritize: 40, verify: 70, finalize: 90 },
       hardStop: true,
       timezone: "Europe/Paris",
@@ -89,10 +92,17 @@ describe("normalizeOptions", () => {
 
   test("ignores invalid booleans and warns", () => {
     const { warn, messages } = collector()
-    const options = normalizeOptions({ hardStop: "yes", inheritToSubagents: 0 }, warn)
+    const options = normalizeOptions({ hardStop: "yes", inheritToSubagents: 0, expirationNotice: 1 }, warn)
     expect(options.hardStop).toBe(false)
     expect(options.inheritToSubagents).toBe(true)
-    expect(messages.length).toBe(2)
+    expect(options.expirationNotice).toBe(false)
+    expect(messages.length).toBe(3)
+  })
+
+  test("accepts expirationNotice true", () => {
+    const { warn, messages } = collector()
+    expect(normalizeOptions({ expirationNotice: true }, warn).expirationNotice).toBe(true)
+    expect(messages).toEqual([])
   })
 
   test("normalizes timezone aliases and rejects bad zones", () => {

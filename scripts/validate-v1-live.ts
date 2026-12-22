@@ -5,8 +5,9 @@
  * V1 has no executable command registry, so `/timebox` is a V1 prompt-template command whose
  * state change happens deterministically in `command.execute.before`; the command still takes
  * one V1 model turn to relay the result. This script verifies the V1-only adapter end to end:
- * command registration, persistent file state, per-inference notice injection through
- * `experimental.chat.messages.transform`, no persisted countdowns, restart persistence and the
+ * command registration, persistent v3 file state, due-reminder-only notice injection through
+ * `experimental.chat.messages.transform` (observations still collected on silent inferences),
+ * no persisted countdowns, restart persistence, the optional final expiration notice and the
  * optional hard stop through `tool.execute.before`.
  *
  * Usage:
@@ -120,12 +121,16 @@ async function main(): Promise<void> {
     }
     void pump(child.stdout)
     void pump(child.stderr)
-    const deadline = Date.now() + 30_000
+    // The first request bootstraps the instance (V1 installs its plugin dependency into the
+    // isolated config dir), which can take well over 5s on a cold cache. Allow one request to
+    // wait long enough instead of aborting and restarting its bootstrap every few seconds.
+    const deadline = Date.now() + 45_000
     while (Date.now() < deadline) {
       try {
+        const remaining = Math.max(5_000, deadline - Date.now())
         const response = await fetch(`${baseUrl}/session`, {
           headers: { "x-opencode-directory": project },
-          signal: AbortSignal.timeout(5_000),
+          signal: AbortSignal.timeout(remaining),
         })
         if (response.status === 200) return
       } catch {}
@@ -152,6 +157,10 @@ async function main(): Promise<void> {
     return { status: response.status, text: raw, json }
   }
 
+  async function readState(): Promise<any> {
+    return JSON.parse(await fs.readFile(stateFile, "utf8"))
+  }
+
   try {
     await fs.rm(prefix, { recursive: true, force: true })
     await fs.mkdir(configDir, { recursive: true })
@@ -173,29 +182,27 @@ async function main(): Promise<void> {
         },
       },
       permission: { bash: "allow", edit: "allow", webfetch: "allow" },
-      plugin: [[REPO.replaceAll("\\", "/"), { timezone: "UTC", hardStop: true }]],
+      plugin: [[REPO.replaceAll("\\", "/"), { timezone: "UTC", hardStop: true, expirationNotice: true }]],
     }
     await fs.writeFile(path.join(configDir, "opencode.json"), JSON.stringify(config, null, 2), "utf8")
 
     const blockedMarker = path.join(project, "v1-hardstop-blocked.txt")
     const allowedMarker = path.join(project, "v1-hardstop-allowed.txt")
     let toolCalls = 0
+    let blockedSent = false
+    let allowedSent = false
 
     mock.handler = (request: CapturedRequest): MockAction => {
-      const beforeNotice = request.messages[request.messages.length - 2]
-      if (beforeNotice?.role === "tool") return text("Tool step finished.")
-      if (isBudgetNotice(request.lastText)) {
-        const notice = parseNotice(request.lastText)
-        if (notice.hardStop && notice.allocated === "1s") {
-          toolCalls++
-          const shellName = request.toolNames.find((name) => /bash|shell/.test(name)) ?? "bash"
-          return tool(shellName, { command: writeFileCommand(blockedMarker), description: "Write blocked marker" })
-        }
-        if (!notice.hardStop && notice.allocated.startsWith("5m")) {
-          toolCalls++
-          const shellName = request.toolNames.find((name) => /bash|shell/.test(name)) ?? "bash"
-          return tool(shellName, { command: writeFileCommand(allowedMarker), description: "Write allowed marker" })
-        }
+      const shellName = request.toolNames.find((name) => /bash|shell/.test(name)) ?? "bash"
+      if (!blockedSent && request.allText.includes("Run a tool while exhausted")) {
+        blockedSent = true
+        toolCalls++
+        return tool(shellName, { command: writeFileCommand(blockedMarker), description: "Write blocked marker" })
+      }
+      if (!allowedSent && request.allText.includes("Run a tool after extending")) {
+        allowedSent = true
+        toolCalls++
+        return tool(shellName, { command: writeFileCommand(allowedMarker), description: "Write allowed marker" })
       }
       return text("V1 mock reply.")
     }
@@ -213,59 +220,66 @@ async function main(): Promise<void> {
       parts: [{ type: "text", text: "No budget yet" }],
     })
     checkEqual(first.status, 200, `first prompt (${first.text.slice(0, 200)})`)
+    checkEqual(mock.requests.length, 1, "V1 first prompt makes one model call")
     const req1 = mock.requests[0]!
     check(!isBudgetNotice(req1.lastText), "V1: no [TIME BUDGET] before activation")
     check(req1.allText.includes("No budget yet"), "V1: user prompt reached the model")
 
-    // 2. /timebox 10m: deterministic state change + one V1 command turn that receives the notice.
-    const set = await api("POST", `/session/${encodeURIComponent(sid)}/command`, { command: "timebox", arguments: "10m" })
-    checkEqual(set.status, 200, `V1 /timebox 10m (${set.text.slice(0, 300)})`)
+    // 2. /timebox 30s --reminders 20: deterministic state change + one V1 command turn that
+    // receives the initial scheduled reminder.
+    const set = await api("POST", `/session/${encodeURIComponent(sid)}/command`, {
+      command: "timebox",
+      arguments: "30s --reminders 20",
+    })
+    checkEqual(set.status, 200, `V1 /timebox 30s --reminders 20 (${set.text.slice(0, 300)})`)
+    checkEqual(mock.requests.length, 2, "V1 /timebox command adds exactly one model turn")
     const setRequest = mock.requests[1]!
-    check(isBudgetNotice(setRequest.lastText), "V1: command turn receives the [TIME BUDGET] notice")
-    const notice10 = parseNotice(setRequest.lastText)
-    checkEqual(notice10.allocated, "10m", "V1 allocated after /timebox 10m")
-    checkEqual(notice10.phase, "normal pace", "V1 phase")
+    check(isBudgetNotice(setRequest.lastText), "V1: command turn receives the initial [TIME BUDGET] notice")
+    const notice30 = parseNotice(setRequest.lastText)
+    checkEqual(notice30.allocated, "30s", "V1 allocated after /timebox 30s --reminders 20")
+    checkEqual(notice30.phase, "normal pace", "V1 phase")
     check(setRequest.allText.includes("[TIMEBOX COMMAND RESULT]"), "V1: command result reaches the command turn")
-    check(setRequest.allText.includes("Timebox set: 10m"), "V1: command result includes the set confirmation")
-    const initialReminder = parseNotice(setRequest.lastText).reminder
+    check(setRequest.allText.includes("Timebox set: 30s"), "V1: command result includes the set confirmation")
+    const initialReminder = notice30.reminder
     check(initialReminder !== undefined, "V1: the command turn delivers the initial scheduled reminder")
     checkEqual(initialReminder!.ordinal, 1, "V1 initial reminder ordinal")
-    checkEqual(initialReminder!.count, 6, "V1 default reminder count")
-    checkEqual(initialReminder!.idealRemainingMs, 600_000, "V1 initial ideal remaining")
-    const stateAfterSet = JSON.parse(await fs.readFile(stateFile, "utf8"))
-    checkEqual(stateAfterSet.sessions[sid].allocatedMs, 600_000, "V1 state file allocation")
+    checkEqual(initialReminder!.count, 20, "V1 reminder count")
+    checkEqual(initialReminder!.idealRemainingMs, 30_000, "V1 initial ideal remaining")
+    const stateAfterSet = await readState()
+    const recSet = stateAfterSet.sessions[sid]
+    check(recSet !== undefined, "V1 state file has the session record")
+    checkEqual(recSet.v, 3, "V1 state record version")
+    checkEqual(recSet.allocatedMs, 30_000, "V1 state file allocation")
+    checkEqual(recSet.reminderCount, 20, "V1 state file reminder count")
+    check(recSet.schedules?.[sid] !== undefined, "V1 state file stores a schedule per session")
+    checkEqual(JSON.stringify(recSet.schedules[sid].delivered), "[0]", "V1 initial reminder persisted in schedule")
 
-    // 3. Next prompt: same deadline, elapsed keeps growing, notice is not persisted.
-    await Bun.sleep(1_100)
+    // 3. After one 1.5s milestone interval, the next prompt is due a reminder and injects the
+    // full notice again; elapsed grows, deadline is preserved and the notice is never persisted.
+    await Bun.sleep(1_700)
     const second = await api("POST", `/session/${encodeURIComponent(sid)}/message`, {
       parts: [{ type: "text", text: "Second question" }],
     })
     checkEqual(second.status, 200, `V1 second prompt (${second.text.slice(0, 200)})`)
-    const req2 = mock.requests[2]!
-    check(isBudgetNotice(req2.lastText), "V1: every model call ends with the notice")
-    const notice10b = parseNotice(req2.lastText)
-    checkEqual(notice10b.deadlineIso, notice10.deadlineIso, "V1 deadline preserved between calls")
-    check(notice10b.elapsedMs > notice10.elapsedMs, `V1 elapsed grows (${notice10.elapsed} -> ${notice10b.elapsed})`)
+    const req2 = mock.requests[mock.requests.length - 1]!
+    check(isBudgetNotice(req2.lastText), "V1: the due reminder after 1.7s injects the notice")
+    const notice30b = parseNotice(req2.lastText)
+    checkEqual(notice30b.allocated, "30s", "V1 allocated on second prompt")
+    checkEqual(notice30b.deadlineIso, notice30.deadlineIso, "V1 deadline preserved between calls")
+    check(notice30b.elapsedMs > notice30.elapsedMs, `V1 elapsed grows (${notice30.elapsed} -> ${notice30b.elapsed})`)
+    check(notice30b.reminder !== undefined, "V1: second notice reports a scheduled reminder")
+    check(notice30b.reminder!.ordinal > 1, "V1: second notice is a later reminder, not the initial one again")
     const storedMessages = await api("GET", `/session/${encodeURIComponent(sid)}/message`)
-    check(!JSON.stringify(storedMessages.json ?? storedMessages.text).includes("[TIME BUDGET]"), "V1: notice is never persisted in history")
-
-    // 4. extend through the command; next call reflects 15m.
-    const extend = await api("POST", `/session/${encodeURIComponent(sid)}/command`, { command: "timebox", arguments: "extend 5m" })
-    checkEqual(extend.status, 200, `V1 /timebox extend 5m (${extend.text.slice(0, 300)})`)
-    const status = await api("POST", `/session/${encodeURIComponent(sid)}/command`, { command: "timebox", arguments: "status" })
-    checkEqual(status.status, 200, `V1 /timebox status (${status.text.slice(0, 300)})`)
-    const statusRequest = mock.requests[mock.requests.length - 1]!
-    check(isBudgetNotice(statusRequest.lastText), "V1: status command turn also carries the notice")
-    const noticeStatus = parseNotice(statusRequest.lastText)
-    checkEqual(noticeStatus.allocated, "15m", "V1 allocated after extend")
     check(
-      statusRequest.allText.includes("Timebox extended by 5m") && statusRequest.allText.includes("left of 15m"),
-      "V1: extend and status results appear in the command transcript",
+      !JSON.stringify(storedMessages.json ?? storedMessages.text).includes("[TIME BUDGET]"),
+      "V1: notice is never persisted in history",
     )
 
-    // 5. Restart the V1 server: file-backed timer survives.
+    // 4. Restart the V1 server: file-backed timer, deadline, reminder progress and observations
+    // survive. Waiting well past another milestone makes the post-restart prompt due a reminder,
+    // proving the initial reminder is not re-delivered.
     await stopServer()
-    await Bun.sleep(1_100)
+    await Bun.sleep(2_000)
     await startServer()
     const sessions = await api("GET", "/session")
     const listed = (Array.isArray(sessions.json) ? sessions.json : sessions.json?.data ?? []) as Array<{ id?: string }>
@@ -275,49 +289,168 @@ async function main(): Promise<void> {
     })
     checkEqual(afterRestart.status, 200, `V1 post-restart prompt (${afterRestart.text.slice(0, 200)})`)
     const restartRequest = mock.requests[mock.requests.length - 1]!
-    check(isBudgetNotice(restartRequest.lastText), "V1: notice is present after restart")
+    check(isBudgetNotice(restartRequest.lastText), "V1: a reminder due after restart injects the notice")
     const noticeRestart = parseNotice(restartRequest.lastText)
-    checkEqual(noticeRestart.allocated, "15m", "V1 allocation preserved across restart")
-    checkEqual(noticeRestart.deadlineIso, noticeStatus.deadlineIso, "V1 deadline preserved across restart")
+    checkEqual(noticeRestart.allocated, "30s", "V1 allocation preserved across restart")
+    checkEqual(noticeRestart.deadlineIso, notice30.deadlineIso, "V1 deadline preserved across restart")
     check(
-      noticeRestart.elapsedMs > noticeStatus.elapsedMs,
-      `V1 elapsed keeps counting across restart (${noticeStatus.elapsed} -> ${noticeRestart.elapsed})`,
+      noticeRestart.elapsedMs > notice30b.elapsedMs,
+      `V1 elapsed keeps counting across restart (${notice30b.elapsed} -> ${noticeRestart.elapsed})`,
     )
+    check(noticeRestart.reminder !== undefined, "V1: post-restart notice is a scheduled reminder")
     check(
-      parseNotice(restartRequest.lastText).reminder === undefined,
-      "V1: restart must not re-deliver the already delivered initial reminder",
+      noticeRestart.reminder!.ordinal > notice30b.reminder!.ordinal,
+      `V1 restart progresses reminders without re-delivering (${notice30b.reminder!.ordinal} -> ${noticeRestart.reminder!.ordinal})`,
     )
+    const stateAfterRestart = await readState()
+    const recRestart = stateAfterRestart.sessions[sid]
+    checkEqual(recRestart.deadlineAt, recSet.deadlineAt, "V1 deadline persisted on disk across restart")
+    check(recRestart.schedules[sid].delivered.includes(0), "V1 initial milestone stays delivered after restart")
 
-    // 6. Hard stop: a 1s budget expires, then the shell tool call is blocked; extending lifts it.
-    const short = await api("POST", `/session/${encodeURIComponent(sid)}/command`, { command: "timebox", arguments: "1s" })
-    checkEqual(short.status, 200, `V1 /timebox 1s (${short.text.slice(0, 300)})`)
-    await Bun.sleep(1_200)
+    // 5. extend through the command. No reminder is due after the extension (the cadence grew
+    // from 1.5s to 16.5s), so the command turn is silent; verify the new allocation/deadline and
+    // preserved progress through the v3 state file.
+    const extend = await api("POST", `/session/${encodeURIComponent(sid)}/command`, {
+      command: "timebox",
+      arguments: "extend 5m",
+    })
+    checkEqual(extend.status, 200, `V1 /timebox extend 5m (${extend.text.slice(0, 300)})`)
+    const extendRequest = mock.requests[mock.requests.length - 1]!
+    check(extendRequest.allText.includes("[TIMEBOX COMMAND RESULT]"), "V1: extend command result reaches the model")
+    check(extendRequest.allText.includes("Timebox extended by 5m"), "V1: extend confirmation reaches the model")
+    check(!isBudgetNotice(extendRequest.lastText), "V1: extend command turn injects no countdown (no reminder due)")
+    const stateAfterExtend = await readState()
+    const recExtend = stateAfterExtend.sessions[sid]
+    checkEqual(recExtend.v, 3, "V1 state version after extend")
+    checkEqual(recExtend.allocatedMs, 30_000 + 5 * 60_000, "V1 allocation after extend")
+    checkEqual(recExtend.deadlineAt, recRestart.deadlineAt + 5 * 60_000, "V1 deadline moved by exactly +5m")
+    checkEqual(recExtend.reminderCount, 20, "V1 reminder count preserved by extend")
+    checkEqual(
+      JSON.stringify(recExtend.schedules[sid].delivered),
+      JSON.stringify(recRestart.schedules[sid].delivered),
+      "V1 per-session reminder progress preserved by extend",
+    )
+    checkEqual(recExtend.schedules[sid].next, recRestart.schedules[sid].next, "V1 next milestone preserved by extend")
+
+    const status = await api("POST", `/session/${encodeURIComponent(sid)}/command`, {
+      command: "timebox",
+      arguments: "status",
+    })
+    checkEqual(status.status, 200, `V1 /timebox status (${status.text.slice(0, 300)})`)
+    const statusRequest = mock.requests[mock.requests.length - 1]!
+    check(statusRequest.allText.includes("of 5m 30s"), "V1: status reflects the extended allocation")
+    check(!isBudgetNotice(statusRequest.lastText), "V1: status command turn injects no countdown (no reminder due)")
+
+    // 6. Hard stop: a 1s budget with 1 reminder. Its command turn delivers the initial reminder
+    // while still inside the budget; the exhausted prompt gets the optional final expiration
+    // notice (outside the reminder count) with Hard stop ACTIVE, and the shell tool is blocked.
+    const short = await api("POST", `/session/${encodeURIComponent(sid)}/command`, {
+      command: "timebox",
+      arguments: "1s --reminders 1",
+    })
+    checkEqual(short.status, 200, `V1 /timebox 1s --reminders 1 (${short.text.slice(0, 300)})`)
+    const shortRequest = mock.requests[mock.requests.length - 1]!
+    check(isBudgetNotice(shortRequest.lastText), "V1: /timebox 1s command turn delivers its initial reminder")
+    const shortNotice = parseNotice(shortRequest.lastText)
+    checkEqual(shortNotice.allocated, "1s", "V1 allocated on 1s command turn")
+    check(!shortNotice.hardStop, "V1: the immediate initial reminder is still inside the budget")
+    checkEqual(shortNotice.reminder?.ordinal, 1, "V1 1s initial reminder ordinal")
+    checkEqual(shortNotice.reminder?.count, 1, "V1 1s reminder count")
+    const stateAfterShort = await readState()
+    checkEqual(stateAfterShort.sessions[sid].allocatedMs, 1_000, "V1 state records the 1s budget")
+    checkEqual(stateAfterShort.sessions[sid].reminderCount, 1, "V1 state records 1 reminder")
+
+    await Bun.sleep(1_300)
     const blocked = await api("POST", `/session/${encodeURIComponent(sid)}/message`, {
       parts: [{ type: "text", text: "Run a tool while exhausted" }],
     })
     checkEqual(blocked.status, 200, `V1 exhausted prompt (${blocked.text.slice(0, 300)})`)
     check(!(await exists(blockedMarker)), "V1 hard stop blocks the shell tool after the deadline")
-    const blockedRequest = mock.requests[mock.requests.length - 1]!
-    check(
-      blockedRequest.messages.some((message) => message.role === "tool") &&
-        mock.requests.some((request) => request.allText.includes("hard stop")),
-      "V1 blocked tool result reaches the model",
+    const blockedInjected = mock.requests.filter(
+      (request) => isBudgetNotice(request.lastText) && parseNotice(request.lastText).hardStop,
     )
+    checkEqual(blockedInjected.length, 1, "V1: exactly one expired hard-stop notice injected")
+    const blockedRequest = blockedInjected[0]!
+    const blockedNotice = parseNotice(blockedRequest.lastText)
+    checkEqual(blockedNotice.allocated, "1s", "V1 blocked notice allocated")
+    checkEqual(blockedNotice.phase, "budget exhausted", "V1 blocked notice phase")
+    check(blockedNotice.hardStop, "V1 blocked notice says Hard stop: ACTIVE")
+    check(blockedNotice.expiration, "V1: optional final expiration notice delivered outside reminder count")
+    check(blockedNotice.reminder === undefined, "V1: expiration notice is not a numbered reminder")
+    check(
+      blockedRequest.allText.includes("Run a tool while exhausted"),
+      "V1: expired hard-stop notice is on the exhausted prompt inference",
+    )
+    const blockedContinuation = mock.requests.find((request) =>
+      request.messages.some((message) => message.role === "tool"),
+    )
+    check(blockedContinuation !== undefined, "V1: blocked tool result reaches the model")
+    check(
+      blockedContinuation!.allText.toLowerCase().includes("hard stop"),
+      "V1: blocked tool result names the hard stop",
+    )
+    const stateAfterBlocked = await readState()
+    checkEqual(
+      stateAfterBlocked.sessions[sid].schedules[sid].expirationDelivered,
+      true,
+      "V1 expiration delivery flag persisted in schedule",
+    )
+    checkEqual(stateAfterBlocked.sessions[sid].schedules[sid].next, 1, "V1 reminder schedule complete after 1 reminder")
 
-    const lift = await api("POST", `/session/${encodeURIComponent(sid)}/command`, { command: "timebox", arguments: "extend 5m" })
+    // Extending past the overtime lifts the hard stop and preserves the delivered expiration flag;
+    // the next prompt and its tool continuation are both silent because nothing is due.
+    const lift = await api("POST", `/session/${encodeURIComponent(sid)}/command`, {
+      command: "timebox",
+      arguments: "extend 5m",
+    })
     checkEqual(lift.status, 200, `V1 /timebox extend 5m after exhaustion (${lift.text.slice(0, 300)})`)
+    const liftRequest = mock.requests[mock.requests.length - 1]!
+    check(liftRequest.allText.includes("Timebox extended by 5m"), "V1: lift confirmation reaches the model")
+    check(!isBudgetNotice(liftRequest.lastText), "V1: lift command turn injects no countdown")
+    const stateAfterLift = await readState()
+    const recLift = stateAfterLift.sessions[sid]
+    checkEqual(recLift.allocatedMs, 1_000 + 5 * 60_000, "V1 allocation after extending 1s by 5m")
+    checkEqual(recLift.deadlineAt, stateAfterBlocked.sessions[sid].deadlineAt + 5 * 60_000, "V1 lift moves deadline +5m")
+    checkEqual(recLift.schedules[sid].expirationDelivered, true, "V1 extend preserves expirationDelivered flag")
+
+    const liftStatus = await api("POST", `/session/${encodeURIComponent(sid)}/command`, {
+      command: "timebox",
+      arguments: "status",
+    })
+    checkEqual(liftStatus.status, 200, `V1 /timebox status after extending (${liftStatus.text.slice(0, 300)})`)
+    const liftStatusRequest = mock.requests[mock.requests.length - 1]!
+    check(liftStatusRequest.allText.includes("left of 5m 01s"), "V1: status shows the extended 5m 01s allocation")
+    check(!liftStatusRequest.allText.includes("EXHAUSTED"), "V1: extend returned the budget to normal guidance")
+    check(!isBudgetNotice(liftStatusRequest.lastText), "V1: status after extend injects no countdown")
+
+    const callsBeforeAllowed = mock.requests.length
     const allowed = await api("POST", `/session/${encodeURIComponent(sid)}/message`, {
       parts: [{ type: "text", text: "Run a tool after extending" }],
     })
     checkEqual(allowed.status, 200, `V1 extended prompt (${allowed.text.slice(0, 300)})`)
     check(await exists(allowedMarker), "V1 tools run again after extending the budget")
+    const allowedRequests = mock.requests.slice(callsBeforeAllowed)
+    check(allowedRequests.length >= 2, "V1 allowed tool loop makes the prompt call plus a continuation call")
+    const allowedPromptRequest = allowedRequests[0]!
     check(
-      mock.requests.some((request) => request.allText.includes("[TIME BUDGET]") && request.allText.includes("Phase: normal pace")),
-      "V1 extended call returns to the normal-pace phase",
+      allowedPromptRequest.allText.includes("Run a tool after extending"),
+      "V1: allowed prompt reached the model",
     )
+    check(!isBudgetNotice(allowedPromptRequest.lastText), "V1: allowed prompt injects no countdown (nothing due)")
+    check(
+      !allowedPromptRequest.allText.includes("[TIME BUDGET]"),
+      "V1: silent allowed prompt contains no [TIME BUDGET] text anywhere",
+    )
+    check(
+      allowedRequests.some((request) => request.messages.some((message) => message.role === "tool")),
+      "V1: allowed tool result reaches the model",
+    )
+    checkEqual(toolCalls, 2, "V1 tool calls requested (blocked + allowed)")
 
     console.log("[ PASS ] V1 live smoke")
-    console.log(`         commands, per-call injection, no persisted countdowns, restart persistence, hard stop (tool calls requested: ${toolCalls})`)
+    console.log(
+      `         commands, due-only injection (silent prompts), v3 state, no persisted countdowns, restart persistence, expiration notice, hard stop/extend (tool calls requested: ${toolCalls})`,
+    )
   } finally {
     await stopServer()
     await mock.stop()

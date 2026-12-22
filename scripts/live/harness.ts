@@ -367,7 +367,12 @@ export class ScenarioEnv {
 
   // ---- Assertion helpers ---------------------------------------------------------------------
 
-  /** Model requests whose last message is our ephemeral [TIME BUDGET] notice. */
+  /** All model requests captured for a session (including auxiliary calls such as compaction). */
+  requestsFor(sessionID: string): CapturedRequest[] {
+    return this.mock.requests.filter((request) => request.sessionID === sessionID)
+  }
+
+  /** Model requests whose last message is our ephemeral [TIME BUDGET] notice (= actual injections). */
   budgetRequests(sessionID?: string): CapturedRequest[] {
     return this.mock.requests.filter(
       (request) => (sessionID === undefined || request.sessionID === sessionID) && isBudgetNotice(request.lastText),

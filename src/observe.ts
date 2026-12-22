@@ -10,8 +10,7 @@ import {
   type ToolPhaseObservation,
 } from "./scheduler.ts"
 
-/** Gaps longer than this are treated as idle time between turns, not a tool-loop interval. */
-export const MAX_INTERVAL_OBSERVATION_MS = 15 * 60_000
+/** Gaps with a clock regression are ignored; legitimate long-running intervals are never discarded. */
 const MAX_TRACKED_ENTRIES = 256
 
 export class SessionObserver {
@@ -32,7 +31,9 @@ export class SessionObserver {
     let interval: number | undefined
     if (this.lastInferenceAt !== undefined) {
       const delta = now - this.lastInferenceAt
-      if (delta >= 0 && delta <= MAX_INTERVAL_OBSERVATION_MS) interval = delta
+      // Non-negative only: idle gaps are separated by execution boundaries (V2 execution
+      // end events, V1 chat.message turn boundaries), so long legitimate tool runs are kept.
+      if (delta >= 0) interval = delta
     }
     this.lastInferenceAt = now
     this.pending = { ...this.pending, intervalMs: interval }
